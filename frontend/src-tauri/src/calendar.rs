@@ -449,6 +449,23 @@ struct Series {
     recurrences: rrule::RRuleSet,
     template: CalendarEventOut,
     base_duration: Option<Duration>,
+    excluded: HashSet<chrono::NaiveDate>,
+}
+
+/// The dates an all-day series' `EXDATE;VALUE=DATE` lines remove. The rrule
+/// crate reads those dates at midnight in the Mac's zone, but a feed with an
+/// `X-WR-TIMEZONE` (Google's) expands the series at midnight in that zone, so
+/// the instants never met and a deleted all-day occurrence stayed listed.
+fn excluded_dates(event: &Event) -> HashSet<chrono::NaiveDate> {
+    event
+        .multi_properties()
+        .get("EXDATE")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|property| property.value().split(','))
+        .filter_map(|value| chrono::NaiveDate::parse_from_str(value.trim(), "%Y%m%d").ok())
+        .collect()
 }
 
 /// Whether the series has an occurrence starting at `original` (as
@@ -592,8 +609,12 @@ pub fn expand_ics(
                 all_day,
                 attendees: attendees.clone(),
             };
+            let excluded = excluded_dates(event);
             for occurrence in result.dates {
                 let occurrence_start = occurrence_utc(&occurrence, all_day);
+                if all_day && excluded.contains(&occurrence_start.date_naive()) {
+                    continue;
+                }
                 let key = (uid.clone(), occurrence_start.timestamp());
                 let instance = match overrides.get(&key) {
                     Some(entry) => {
@@ -619,6 +640,7 @@ pub fn expand_ics(
                     recurrences,
                     template,
                     base_duration,
+                    excluded,
                 },
             );
         } else if let Some(start) = base_start {
@@ -657,7 +679,9 @@ pub fn expand_ics(
         };
         let instance = apply_override(&found.template, entry, original, found.base_duration);
         // Checked last: it walks the series from its start.
+        let all_day = found.template.all_day;
         if overlaps(instance.start, instance.end)
+            && !(all_day && found.excluded.contains(&original.date_naive()))
             && is_occurrence(&found.recurrences, original, found.template.all_day)
         {
             output.push(instance);
@@ -949,6 +973,10 @@ pub fn linking_inputs<R: Runtime>(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+#[path = "calendar_proptests.rs"]
+mod proptests;
 
 #[cfg(test)]
 mod tests {
@@ -1297,6 +1325,25 @@ END:VCALENDAR\r\n";
         let events = expand_ics(&body, at(2026, 3, 1), at(2026, 3, 6)).unwrap();
         let starts: Vec<DateTime<Utc>> = events.iter().map(|e| e.start).collect();
         assert_eq!(starts, vec![at(2026, 3, 2), at(2026, 3, 4)]);
+    }
+
+    // Found by the property test: Google feeds carry X-WR-TIMEZONE, which
+    // anchors an all-day series at midnight in that zone, while the rrule
+    // crate reads EXDATE;VALUE=DATE at midnight in the Mac's zone. Unless the
+    // two zones agreed, a deleted all-day occurrence stayed listed.
+    #[test]
+    fn all_day_exdates_apply_whatever_the_calendar_zone() {
+        for zone in ["Europe/Berlin", "Asia/Kolkata", "America/New_York", "UTC"] {
+            let body = format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Minutes Test//EN\r\nX-WR-TIMEZONE:{zone}\r\n\
+                 BEGIN:VEVENT\r\nUID:h\r\nDTSTAMP:20260101T000000Z\r\n\
+                 DTSTART;VALUE=DATE:20260302\r\nDTEND;VALUE=DATE:20260303\r\nSUMMARY:Focus day\r\n\
+                 RRULE:FREQ=DAILY;COUNT=3\r\nEXDATE;VALUE=DATE:20260303\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            let events = expand_ics(&body, at(2026, 3, 1), at(2026, 3, 6)).unwrap();
+            let starts: Vec<DateTime<Utc>> = events.iter().map(|e| e.start).collect();
+            assert_eq!(starts, vec![at(2026, 3, 2), at(2026, 3, 4)], "{zone}");
+        }
     }
 
     #[test]
