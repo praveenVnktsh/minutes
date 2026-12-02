@@ -215,7 +215,15 @@ export class NotePersistenceService {
     }
     const matching = [...this.entries.values()].filter((entry) => this.matches(entry.target, scope));
     const results = await Promise.allSettled(matching.map((entry) => this.flushEntry(entry)));
-    const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    // An unscoped flush is the one navigation waits on. It still tries every
+    // unsaved document, but only one on screen (something subscribed to it)
+    // can block leaving: a document whose save fails for good after its page
+    // closed (its folder removed, say) would otherwise block every navigation
+    // until restart. It keeps its draft and error state; a scoped flush or a
+    // new edit retries it.
+    const failed = results.find((result, index): result is PromiseRejectedResult => (
+      result.status === 'rejected' && (scope !== undefined || matching[index].listeners.size > 0)
+    ));
     if (failed) throw failed.reason;
   };
 
