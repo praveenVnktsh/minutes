@@ -398,6 +398,8 @@ export function RecordingControllerProvider({
   const finalizeHandlerRef = useRef<(sessionId: string, saveMeeting?: boolean) => Promise<void>>(async () => {});
   const retryActionRef = useRef<(() => Promise<void>) | null>(null);
   const meetingCreationsRef = useRef(new Map<string, Promise<{ meetingId: string; title: string } | null>>());
+  /** Sessions whose finalization failed on this page; the snapshot effect leaves them to their retry. */
+  const failedFinalizationsRef = useRef(new Set<string>());
   const persistStartedSessionRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
   const mountedRef = useRef(true);
 
@@ -1042,6 +1044,7 @@ export function RecordingControllerProvider({
         sessionsRef.current.delete(sessionId);
         persistSessions(sessionsRef.current);
       } catch (error) {
+        failedFinalizationsRef.current.add(sessionId);
         recordingState.setStatus(RecordingStatus.ERROR, messageOf(error));
         reportError(
           'persistence',
@@ -1150,6 +1153,9 @@ export function RecordingControllerProvider({
       ) continue;
       const finalization = finalizationsRef.current.get(activity.task_id);
       if (finalization?.completed || finalization?.promise) continue;
+      // One that failed on this page has its retry (the banner, the next
+      // start); rerunning it on every render would loop on a lasting failure.
+      if (failedFinalizationsRef.current.has(activity.task_id)) continue;
       void runLifecycle(
         'finalize',
         activity.task_id,

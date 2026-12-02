@@ -82,6 +82,9 @@ const clearTranscripts = mock(() => {});
 const setMeetingTitle = mock(() => {});
 const markMeetingAsSaved = mock(async () => {});
 const markRecoveryMeetingSaved = mock(async (_meetingId: string) => {});
+let liveTranscripts: Array<Record<string, unknown>> = [];
+let audioPath: string | null = null;
+const liveTranscriptsRead = mock(async (_recoveryId: string) => liveTranscripts);
 const flushBuffer = mock(() => {});
 let flushNotesImpl: () => Promise<void> = async () => {};
 const flushNotes = mock(() => flushNotesImpl());
@@ -175,6 +178,7 @@ const invoke = mock(async (command: string, _args?: Record<string, unknown>): Pr
     case 'speech_models_status': return { models: [], liveReady: true, batchReady: true, diarizationReady: true };
     case 'set_live_transcription_enabled': return undefined;
     case 'get_meeting_folder_path': return '/recordings/live';
+    case 'api_get_meeting_audio_path': return audioPath;
     default: return undefined;
   }
 });
@@ -267,6 +271,7 @@ mock.module('../../src/services/indexedDBService', () => ({
     deleteOldMeetings: async () => 0,
     deleteSavedMeetings: async () => 0,
     markMeetingSavedStrict: markRecoveryMeetingSaved,
+    getTranscriptsStrict: liveTranscriptsRead,
   },
 }));
 const recovery = {
@@ -303,6 +308,8 @@ beforeEach(() => {
   activitySnapshot = { revision: 0, recording: null, activities: [] };
   recordingDuration = null;
   transcriptHistory = [];
+  liveTranscripts = [];
+  audioPath = null;
   nativeStopCompleted = false;
   notesMarkdown = '';
   notesLoadError = null;
@@ -320,6 +327,7 @@ beforeEach(() => {
     onRecordingStartRequested, onRecordingStopped,
     onTranscriptionError, getPendingRecordingRequest, getActivitySnapshot,
     getRecordingState, getRecordingMeetingName, getTranscriptHistory, markRecoveryMeetingSaved, loadNotes,
+    liveTranscriptsRead,
   ].forEach((fn) => fn.mockClear());
 });
 
@@ -996,6 +1004,30 @@ describe('RecordingControllerProvider', () => {
     expect(saveMeeting.mock.calls[0]?.[4]).toBe('tray-meeting');
   });
 
+  test('a finalization that keeps failing is not retried in a loop when the lock frees', async () => {
+    nativeStopCompleted = true;
+    sessionStorage.setItem('active_recording_sessions', JSON.stringify([{
+      sessionId: 'always-fails-session', meetingId: 'meeting-fails', title: 'Fails',
+      folderPath: '/recordings/fails', recordingSeconds: 60, recoveryMeetingId: 'recovery-current',
+    }]));
+    activitySnapshot = {
+      revision: 4,
+      recording: null,
+      activities: [{ task_id: 'always-fails-session', meeting_id: 'meeting-fails', kind: 'recording', status: 'ready' }],
+    };
+    saveMeeting.mockImplementation(async () => { throw new Error('database busy'); });
+    try {
+      await mount();
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+
+      // Its retry is the banner (and the next start), not an immediate rerun.
+      expect(saveMeeting).toHaveBeenCalledTimes(1);
+      expect(controller.feedback?.title).toBe('Meeting needs attention');
+    } finally {
+      saveMeeting.mockImplementation(async () => ({ meeting_id: 'meeting-created' }));
+    }
+  });
+
   test('an older meeting finalized after a newer session started still marks its own recovery draft', async () => {
     // Stopped from the tray, then a new recording started before the old one
     // was finalized: the old one finalizes later, while the new one is latest.
@@ -1198,5 +1230,31 @@ describe('RecordingControllerProvider', () => {
     expect(onRecordingStopped).toHaveBeenCalledTimes(1);
     expect(onTranscriptionError).toHaveBeenCalledTimes(1);
     expect(listen.mock.calls.some((call) => call[0] === 'recording-stop-complete')).toBe(true);
+  });
+
+  test('a healthy stop whose transcript read fails still retries instead of using the live transcript', async () => {
+    activityRecording = {
+      session_id: 'healthy-session', meeting_id: 'meeting-healthy', status: 'recording', error: null,
+    };
+    recordingDuration = 30;
+    liveTranscripts = [{ id: 1, meetingId: 'recovery-current', text: 'live', timestamp: '00:01', confidence: 1, sequenceId: 1, storedAt: 1 }];
+    stopRecording.mockImplementationOnce(async () => {
+      nativeStopCompleted = true;
+      activityRecording = null;
+      activitySnapshot = {
+        revision: 7,
+        recording: null,
+        activities: [{ task_id: 'healthy-session', meeting_id: 'meeting-healthy', kind: 'recording', status: 'ready' }],
+      };
+    });
+    getTranscriptHistory.mockImplementationOnce(async () => { throw new Error('IPC timed out'); });
+    await mount();
+
+    await act(async () => { await controller.stopRecording().catch(() => {}); });
+
+    expect(liveTranscriptsRead).not.toHaveBeenCalled();
+    expect(saveMeeting).not.toHaveBeenCalled();
+    expect(controller.feedback?.title).toBe('Meeting needs attention');
+    expect(controller.canRetryFeedback).toBe(true);
   });
 });
