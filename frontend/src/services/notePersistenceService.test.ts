@@ -399,4 +399,34 @@ describe('NotePersistenceService', () => {
     expect(saved).toEqual(['kept']);
     expect(service.getSnapshot(deleted).document).toBeNull();
   });
+
+  it('a save into a deleted meeting is ignored, so it can never block navigation', async () => {
+    // Found by model checking (docs/formal/notes-persistence.tla): the page
+    // of a deleted meeting can still be open (a short recording is discarded
+    // at the end of finalize while its notes editor stays on screen). Typing
+    // there re-created the entry; every save failed on the missing meeting
+    // row, and every global flushNotes() (all navigation) then failed too.
+    const storage = memoryStorage();
+    const saved: string[] = [];
+    const service = new NotePersistenceService({
+      storage,
+      debounceMs: 60_000,
+      save: async (target) => {
+        if (target.kind === 'meeting' && target.meetingId === 'discarded') {
+          throw new Error('Could not attach notes to meeting: FOREIGN KEY constraint failed');
+        }
+        saved.push(noteDocumentId(target));
+      },
+    });
+    const discarded = meetingNotesTarget('discarded');
+    service.forgetNotes({ meetingId: 'discarded' });
+
+    service.saveNotes(discarded, document('typed on the discarded meeting'));
+    service.saveNotes(meetingNotesTarget('other'), document('elsewhere'));
+
+    await service.flushNotes();
+    expect(saved).toEqual(['meeting:other']);
+    expect(service.getSnapshot(discarded).saveState).toBe('saved');
+    expect([...storage.values.keys()].some((key) => key.includes('discarded'))).toBe(false);
+  });
 });

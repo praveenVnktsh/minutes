@@ -114,6 +114,8 @@ async function saveToTauri(target: NoteDocumentTarget, document: LiveNotesDocume
 
 export class NotePersistenceService {
   private readonly entries = new Map<string, NoteEntry>();
+  /** Documents of deleted meetings (forgetNotes): never written again. */
+  private readonly forgotten = new Set<string>();
   private readonly storage?: DraftStorage;
   private readonly loadDocument: (target: NoteDocumentTarget) => Promise<LiveNotesDocument | null>;
   private readonly saveDocument: (target: NoteDocumentTarget, document: LiveNotesDocument) => Promise<void>;
@@ -181,6 +183,9 @@ export class NotePersistenceService {
   };
 
   saveNotes = (target: NoteDocumentTarget, document: LiveNotesDocument): number => {
+    // A deleted meeting's page can still be open; what is typed there has no
+    // meeting to go to, and a save that can only fail would block every flush.
+    if (this.forgotten.has(noteDocumentId(target))) return this.entry(target).revision;
     const entry = this.entry(target);
     entry.document = document;
     entry.revision += 1;
@@ -218,11 +223,13 @@ export class NotePersistenceService {
    * Drops everything held for a deleted meeting's notes: the in-memory entry,
    * any pending save, and the recovery draft in storage. Without this a later
    * flush (on navigation) would try to save notes for a meeting that no longer
-   * exists, and a stale draft could reappear.
+   * exists, and a stale draft could reappear. Later saves to it are ignored.
    */
   forgetNotes = (scope: FlushNotesScope | NoteDocumentTarget): void => {
+    for (const target of this.scopeTargets(scope)) this.forgotten.add(noteDocumentId(target));
     for (const [id, entry] of [...this.entries.entries()]) {
       if (!this.matches(entry.target, scope)) continue;
+      this.forgotten.add(id);
       if (entry.saveTimer) {
         clearTimeout(entry.saveTimer);
         entry.saveTimer = null;

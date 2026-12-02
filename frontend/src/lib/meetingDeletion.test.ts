@@ -4,6 +4,7 @@ import {
   DELETE_BLOCKED_RECORDING,
   DELETE_BLOCKED_SUMMARY,
   DELETE_BLOCKED_TRANSCRIBING,
+  discardMeeting,
   folderNotRemovedMessage,
   meetingDeleteBlockedReason,
 } from './meetingDeletion'
@@ -41,5 +42,32 @@ describe('folderNotRemovedMessage', () => {
       .toBe("The meeting was deleted, but its recording folder couldn't be removed: /x/Standup")
     expect(folderNotRemovedMessage({ folder_not_removed: null, folder_error: null })).toBeNull()
     expect(folderNotRemovedMessage(null)).toBeNull()
+  })
+})
+
+describe('discardMeeting', () => {
+  test('forgets the meeting notes once the meeting is deleted', async () => {
+    // The short-recording auto-discard deleted the meeting but kept its notes
+    // entry, with its editor still open: a save typed there could only fail
+    // and then blocked every navigation (docs/formal/notes-persistence.tla).
+    const calls: string[] = []
+    const result = await discardMeeting('short-one', {
+      invoke: async (command, args) => {
+        calls.push(`${command}:${String(args.meetingId)}`)
+        return { folder_not_removed: null, folder_error: null }
+      },
+      forgetNotes: (scope) => { calls.push(`forget:${scope.meetingId}`) },
+    })
+    expect(calls).toEqual(['api_discard_meeting:short-one', 'forget:short-one'])
+    expect(result).toEqual({ folder_not_removed: null, folder_error: null })
+  })
+
+  test('keeps the notes when the delete is refused', async () => {
+    const forgotten: string[] = []
+    await expect(discardMeeting('busy-one', {
+      invoke: async () => { throw new Error(DELETE_BLOCKED_TRANSCRIBING) },
+      forgetNotes: (scope) => { forgotten.push(String(scope.meetingId)) },
+    })).rejects.toThrow(DELETE_BLOCKED_TRANSCRIBING)
+    expect(forgotten).toEqual([])
   })
 })

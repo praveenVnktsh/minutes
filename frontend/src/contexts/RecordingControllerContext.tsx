@@ -49,6 +49,7 @@ import {
   notePersistenceService,
 } from '@/services/notePersistenceService';
 import { originalNotesMarkdown } from '@/lib/meetingExport';
+import { discardMeeting } from '@/lib/meetingDeletion';
 import type { LiveNotesDocument } from '@/lib/liveNotes';
 import type { Transcript } from '@/types';
 
@@ -823,7 +824,7 @@ export function RecordingControllerProvider({
           hasTranscript,
         })) {
           if (!finalization.discarded) {
-            await invoke('api_discard_meeting', { meetingId: savedMeetingId });
+            await discardMeeting(savedMeetingId);
             finalization.discarded = true;
             checkpointFinalization(session, finalization, sessionsRef.current);
           }
