@@ -55,7 +55,7 @@ Object.defineProperty(globalThis, 'window', {
 interface TestRecordingActivity {
   session_id: string;
   meeting_id: string | null;
-  status: 'recording' | 'paused';
+  status: 'starting' | 'recording' | 'paused';
   error: null;
 }
 let activityRecording: TestRecordingActivity | null = null;
@@ -918,6 +918,42 @@ describe('RecordingControllerProvider', () => {
     expect(stopRecording).not.toHaveBeenCalled();
     expect(activityRecording.status).toBe('recording');
     expect(controller.feedback?.title).toBe('Recording is still active');
+  });
+
+  test('a stop while the native recording is still starting does not finalize the session', async () => {
+    // After a reload during the start, the page shows the starting recording
+    // with Stop available. IS_RECORDING is still false, so the native state
+    // reports is_recording false while the activity holds the session.
+    activityRecording = {
+      session_id: 'starting-session', meeting_id: null, status: 'starting', error: null,
+    };
+    getRecordingState.mockImplementation(async () => ({
+      is_recording: false, is_paused: false, is_active: false,
+      recording_duration: null, active_duration: null,
+      session_id: activityRecording?.session_id ?? null, active_meeting_id: null,
+    }));
+    stopRecording.mockImplementationOnce(async () => {
+      throw new Error('Recording is still starting. Stop it again in a moment.');
+    });
+    try {
+      await mount();
+      await act(async () => { await controller.stopRecording().catch(() => {}); });
+
+      expect(getTranscriptHistory).not.toHaveBeenCalled();
+      expect(saveMeeting).not.toHaveBeenCalled();
+      expect(controller.feedback?.title).toBe('Recording is still active');
+      expect(controller.canRetryFeedback).toBe(true);
+    } finally {
+      getRecordingState.mockImplementation(async () => ({
+        is_recording: Boolean(activityRecording),
+        is_paused: activityRecording?.status === 'paused',
+        is_active: Boolean(activityRecording),
+        recording_duration: recordingDuration,
+        active_duration: recordingDuration,
+        session_id: activityRecording?.session_id ?? null,
+        active_meeting_id: activityRecording?.meeting_id ?? null,
+      }));
+    }
   });
 
   test('keeps pause rejection scoped to command feedback without changing native state', async () => {

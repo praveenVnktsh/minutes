@@ -99,6 +99,23 @@ struct RecordingStarted {
     session_id: String,
 }
 
+/// The stop command's answer when there is no capture to stop. Nothing is
+/// recording: Ok. A session that is still starting (the activity holds it
+/// before IS_RECORDING turns on) is not stopped, so saying Ok would let the
+/// frontend finalize a meeting whose recording then carries on unsaved.
+fn stop_without_capture(
+    has_capture: bool,
+    starting_session: Option<&str>,
+) -> Option<Result<(), String>> {
+    if has_capture {
+        return None;
+    }
+    Some(match starting_session {
+        Some(_) => Err("Recording is still starting. Stop it again in a moment.".to_string()),
+        None => Ok(()),
+    })
+}
+
 fn begin_recording_request(request_id: Option<String>) -> Result<Option<String>, String> {
     match request_id {
         Some(request_id) => {
@@ -270,14 +287,42 @@ mod detach_tests {
     }
 }
 
+#[cfg(test)]
+mod stop_command_tests {
+    use super::stop_without_capture;
+
+    #[test]
+    fn stopping_with_nothing_recording_succeeds() {
+        assert_eq!(stop_without_capture(false, None), Some(Ok(())));
+    }
+
+    #[test]
+    fn stopping_a_recording_that_is_still_starting_is_refused() {
+        assert!(matches!(
+            stop_without_capture(false, Some("recording-starting")),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn a_live_capture_goes_through_the_stop_path() {
+        assert_eq!(stop_without_capture(true, Some("recording-live")), None);
+    }
+}
+
 #[tauri::command]
 async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> Result<(), String> {
     log_info!("Attempting to stop recording...");
 
     // Check the actual audio recording system state instead of the flag
-    if !audio::recording_commands::has_recording_session() {
-        log_info!("Recording is already stopped");
-        return Ok(());
+    let starting_session =
+        meeting_activity::recording_identity().map(|recording| recording.session_id);
+    if let Some(result) = stop_without_capture(
+        audio::recording_commands::has_recording_session(),
+        starting_session.as_deref(),
+    ) {
+        log_info!("No capture to stop: {:?}", result);
+        return result;
     }
 
     // Call the actual audio recording system to stop

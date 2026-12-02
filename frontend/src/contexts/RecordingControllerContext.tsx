@@ -1075,7 +1075,10 @@ export function RecordingControllerProvider({
             'recording',
             () => stopHandlerRef.current(options),
           );
-        } else if (nativeState.is_recording && nativeState.session_id === sessionId) {
+        } else if (nativeState.session_id === sessionId) {
+          // The native recorder still holds this session (starting, live or
+          // stopping), even when it is not capturing yet: finalizing it now
+          // would complete a meeting whose recording then carries on unsaved.
           reportError('capture', 'Recording is still active', error, 'recording', () => stopHandlerRef.current(options));
         } else {
           try {
