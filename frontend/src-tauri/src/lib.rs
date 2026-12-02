@@ -203,18 +203,18 @@ async fn start_recording_command<R: Runtime>(
 
             log_info!("Recording started successfully");
 
-            // Show recording started notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_started_notification(
-                &app,
-                &notification_manager_state,
-                meeting_name,
-            )
-            .await
-            {
-                log_error!("Failed to show recording started notification: {}", e);
-            }
+            // The notification (which respects the user's preferences) is
+            // optional: the session id must not wait for it.
+            let notify_app = app.clone();
+            detach("recording started notification", async move {
+                let state = notify_app.state::<NotificationManagerState<R>>();
+                notifications::commands::show_recording_started_notification(
+                    &notify_app,
+                    &state,
+                    meeting_name,
+                )
+                .await
+            });
 
             Ok(RecordingStarted { session_id })
         }
@@ -234,6 +234,39 @@ async fn start_recording_command<R: Runtime>(
             }
             Err(error)
         }
+    }
+}
+
+/// Runs optional follow-up work (a notification) in the background, so a
+/// critical command never waits on it or fails because of it: a notification
+/// that hangs on its locks or settings would otherwise hold back the session
+/// id after a start, or the meeting's finalization after a stop.
+fn detach<F>(what: &'static str, work: F)
+where
+    F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = work.await {
+            log_error!("Failed to show {what}: {error}");
+        }
+    });
+}
+
+#[cfg(test)]
+mod detach_tests {
+    use super::detach;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_hanging_or_failing_notification_does_not_hold_the_caller() {
+        let returned = tokio::time::timeout(Duration::from_millis(200), async {
+            detach("hanging notification", std::future::pending());
+            detach("failing notification", async {
+                anyhow::bail!("no permission")
+            });
+        })
+        .await;
+        assert!(returned.is_ok(), "the caller waited for its notification");
     }
 }
 
@@ -259,31 +292,16 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
         Ok(_) => {
             tray::update_tray_menu(&app);
 
-            // Create the save directory if it doesn't exist
-            if let Some(parent) = std::path::Path::new(&args.save_path).parent() {
-                if !parent.exists() {
-                    log_info!("Creating directory: {:?}", parent);
-                    if let Err(e) = std::fs::create_dir_all(parent) {
-                        let err_msg = format!("Failed to create save directory: {}", e);
-                        log_error!("{}", err_msg);
-                        return Err(err_msg);
-                    }
-                }
-            }
-
-            // Show recording stopped notification through NotificationManager
-            // This respects user's notification preferences
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_stopped_notification(
-                &app,
-                &notification_manager_state,
-            )
-            .await
-            {
-                log_error!("Failed to show recording stopped notification: {}", e);
-            } else {
-                log_info!("Successfully showed recording stopped notification");
-            }
+            // The recording is saved to its meeting folder; `save_path` is not
+            // written, so nothing here may fail a stop that succeeded. The
+            // notification is optional: the frontend finalizes the meeting
+            // once this returns, so it must not wait for it.
+            let notify_app = app.clone();
+            detach("recording stopped notification", async move {
+                let state = notify_app.state::<NotificationManagerState<R>>();
+                notifications::commands::show_recording_stopped_notification(&notify_app, &state)
+                    .await
+            });
 
             Ok(())
         }
