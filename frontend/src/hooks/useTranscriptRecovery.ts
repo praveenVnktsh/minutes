@@ -9,6 +9,7 @@ import { useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { indexedDBService, MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
 import { storageService } from '@/services/storageService';
+import { flushNotes } from '@/services/notePersistenceService';
 
 export interface AudioRecoveryStatus {
   status: string; // "success" | "partial" | "failed" | "none"
@@ -308,6 +309,11 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
 
       if (folderPath) {
         try {
+          // Notes typed just before the crash may only be in their crash
+          // draft; write them to the folder before it is attached.
+          await flushNotes({ sessionId: folderPath }).catch((error) => {
+            console.warn('Could not write the recovered live notes draft:', error);
+          });
           await invoke('attach_live_notes', { meetingId: savedMeetingId, folderPath });
         } catch (error) {
           console.warn('Could not attach recovered live notes:', error);

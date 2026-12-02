@@ -1904,4 +1904,41 @@ mod discard_meeting_tests {
         assert_eq!(rows(&pool, "transcripts", &id).await, 1);
         assert!(folder.exists());
     }
+
+    /// The busy check runs before the delete, not under one lock with it, so
+    /// a job can start (or be past the check) and write after the delete
+    /// commits (docs/formal/delete-vs-jobs.tla). What keeps that from leaving
+    /// orphaned rows, or a waiting final pass that is retried for good, is
+    /// the foreign keys every meeting-keyed table has, enforced by the app's
+    /// own pool (sqlx turns them on). This pins that on the real pool.
+    #[tokio::test]
+    async fn a_job_writing_after_the_delete_fails_instead_of_orphaning_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meeting_minutes.sqlite");
+        let manager = crate::database::manager::DatabaseManager::new(
+            &db.to_string_lossy(),
+            &dir.path().join("none.db").to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let pool = manager.pool();
+        let id = meeting(pool, None).await;
+        discard_meeting(pool, &id).await.unwrap();
+
+        // A final pass that read the meeting before the delete now queues it.
+        let queued = crate::audio::final_pass::mark_queued(pool, &id, "/gone", None, false).await;
+        // A final pass that transcribed it now saves its transcript.
+        let saved = sqlx::query(
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp) VALUES ('t', ?, 'hi', 'now')",
+        )
+        .bind(&id)
+        .execute(pool)
+        .await;
+
+        assert!(queued.unwrap_err().to_string().contains("FOREIGN KEY"));
+        assert!(saved.unwrap_err().to_string().contains("FOREIGN KEY"));
+        for table in MEETING_TABLES {
+            assert_eq!(rows(pool, table, &id).await, 0, "{table}");
+        }
+    }
 }

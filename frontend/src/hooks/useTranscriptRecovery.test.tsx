@@ -9,7 +9,7 @@ const transcripts: StoredTranscript[] = [
 
 let audioStatus = 'success';
 const invoke = mock(async (command: string, _args?: Record<string, unknown>) =>
-  command === 'recover_audio_from_checkpoints'
+  calls.push(command) && command === 'recover_audio_from_checkpoints'
     ? { status: audioStatus, chunk_count: 1, estimated_duration_seconds: 1, message: '' }
     : undefined
 );
@@ -32,19 +32,28 @@ const getMeeting = mock(async (id: string) => {
   return { id, title: 'Standup' };
 });
 
+// Every call, in order: invoke commands and note flushes share one log.
+const calls: string[] = [];
+const flushNotes = mock(async (scope?: { sessionId?: string }) => {
+  calls.push(`flushNotes:${scope?.sessionId ?? ''}`);
+});
+
 const originalCore = { ...await import('@tauri-apps/api/core') };
+const originalNotes = { ...await import('@/services/notePersistenceService') };
 const originalIndexedDB = { ...await import('@/services/indexedDBService') };
 const originalStorage = { ...await import('@/services/storageService') };
 afterAll(() => {
   mock.module('@tauri-apps/api/core', () => originalCore);
   mock.module('@/services/indexedDBService', () => originalIndexedDB);
   mock.module('@/services/storageService', () => originalStorage);
+  mock.module('@/services/notePersistenceService', () => originalNotes);
 });
 mock.module('@tauri-apps/api/core', () => ({ invoke }));
 mock.module('@/services/indexedDBService', () => ({
   indexedDBService: { getMeetingMetadata, getTranscriptsStrict, markMeetingSavedStrict, markResumeAppendedStrict },
 }));
 mock.module('@/services/storageService', () => ({ storageService: { saveMeeting, getMeeting } }));
+mock.module('@/services/notePersistenceService', () => ({ ...originalNotes, flushNotes }));
 
 const { useTranscriptRecovery } = await import('./useTranscriptRecovery');
 
@@ -103,6 +112,8 @@ function entry(extra: Partial<MeetingMetadata> = {}): MeetingMetadata {
 const expectedTranscripts = [expect.objectContaining({ text: 'hello', sequence_id: 1 })];
 
 beforeEach(() => {
+  calls.length = 0;
+  flushNotes.mockClear();
   invoke.mockClear();
   saveMeeting.mockClear();
   getMeeting.mockClear();
@@ -124,6 +135,20 @@ afterEach(async () => {
 });
 
 describe('useTranscriptRecovery recoverMeeting', () => {
+  test('the live notes typed just before the crash are written before they are attached', async () => {
+    // Found by model checking (docs/formal/notes-persistence.tla): the notes
+    // not yet on disk at the crash live in a crash draft; attaching the file
+    // without writing that draft first left them out of the meeting.
+    stubSessionStorage();
+    metadata = entry();
+    await recover('recovery-1');
+
+    expect(flushNotes).toHaveBeenCalledWith({ sessionId: '/meetings/standup' });
+    const flushed = calls.indexOf('flushNotes:/meetings/standup');
+    expect(flushed).toBeGreaterThanOrEqual(0);
+    expect(flushed).toBeLessThan(calls.indexOf('attach_live_notes'));
+  });
+
   test('a resumed entry appends into the meeting it resumed', async () => {
     stubSessionStorage();
     metadata = entry({ resumeOfMeetingId: 'meeting-orig' });

@@ -49,7 +49,8 @@ import {
   notePersistenceService,
 } from '@/services/notePersistenceService';
 import { originalNotesMarkdown } from '@/lib/meetingExport';
-import type { LiveNotesDocument } from '@/lib/liveNotes';
+import { discardMeeting } from '@/lib/meetingDeletion';
+import { notesKeptAtHandoff, type LiveNotesDocument } from '@/lib/liveNotes';
 import type { Transcript } from '@/types';
 
 const ACTIVE_MEETING_KEY = 'active_recording_meeting_id';
@@ -794,7 +795,7 @@ export function RecordingControllerProvider({
               || Date.parse(existingNotes.document.updatedAt) > Date.parse(finalization.attachedNotes.updatedAt)
             )
           ) {
-            notePersistenceService.saveNotes(notesTarget, existingNotes.document);
+            notePersistenceService.saveNotes(notesTarget, notesKeptAtHandoff(existingNotes.document, finalization.attachedNotes));
             await flushNotes({ meetingId: savedMeetingId });
           }
           finalization.notesAttached = true;
@@ -823,7 +824,7 @@ export function RecordingControllerProvider({
           hasTranscript,
         })) {
           if (!finalization.discarded) {
-            await invoke('api_discard_meeting', { meetingId: savedMeetingId });
+            await discardMeeting(savedMeetingId);
             finalization.discarded = true;
             checkpointFinalization(session, finalization, sessionsRef.current);
           }
