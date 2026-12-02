@@ -55,7 +55,7 @@ Object.defineProperty(globalThis, 'window', {
 interface TestRecordingActivity {
   session_id: string;
   meeting_id: string | null;
-  status: 'recording' | 'paused';
+  status: 'starting' | 'recording' | 'paused';
   error: null;
 }
 let activityRecording: TestRecordingActivity | null = null;
@@ -70,6 +70,10 @@ let transcriptHistory: Array<Record<string, unknown>> = [];
 let nativeStopCompleted = false;
 const rehydrate = mock(async () => {});
 const setStatus = mock(() => {});
+const recordingStateValue = {
+  setStatus,
+  get recordingDuration() { return recordingDuration; },
+};
 const push = mock(() => {});
 const refetchMeetings = mock(async () => {});
 const setCurrentMeeting = mock(() => {});
@@ -207,7 +211,8 @@ mock.module('../../src/contexts/RecordingStateContext', () => ({
     IDLE: 'idle', STARTING: 'starting', STOPPING: 'stopping',
     PROCESSING_TRANSCRIPTS: 'processing', SAVING: 'saving', ERROR: 'error',
   },
-  useRecordingState: () => ({ setStatus, recordingDuration }),
+  // One stable value, as the real context provides between status changes.
+  useRecordingState: () => recordingStateValue,
 }));
 mock.module('../../src/contexts/TranscriptContext', () => ({
   useTranscripts: () => ({
@@ -221,7 +226,7 @@ mock.module('../../src/components/Sidebar/SidebarProvider', () => ({
 mock.module('../../src/lib/debugMode', () => ({ cachedDebugMode: () => false }));
 const showRecordingNotification = mock(async (): Promise<void> => {});
 mock.module('../../src/lib/recordingNotification', () => ({ showRecordingNotification }));
-mock.module('../../src/lib/autoSummary', () => ({ markDeferredMeetingForAutoSummary: () => {} }));
+mock.module('../../src/lib/autoSummary', () => ({ clearLegacyDeferredSummaries: () => {} }));
 mock.module('../../src/services/notePersistenceService', () => ({
   flushNotes,
   meetingNotesTarget: (meetingId: string) => ({ kind: 'meeting', meetingId }),
@@ -273,7 +278,7 @@ const recovery = {
 };
 mock.module('../../src/hooks/useTranscriptRecovery', () => ({ useTranscriptRecovery: () => recovery }));
 
-const { RecordingControllerProvider, useRecordingController } = await import('../../src/contexts/RecordingControllerContext');
+const { RecordingControllerProvider, useRecordingController, lifecycleTimeouts } = await import('../../src/contexts/RecordingControllerContext');
 const { RecordingControllerFeedback } = await import('../../src/components/RecordingControllerFeedback');
 type Controller = ReturnType<typeof useRecordingController>;
 let controller: Controller;
@@ -357,6 +362,79 @@ describe('RecordingControllerProvider', () => {
     expect(push).toHaveBeenCalledWith('/meeting-details?id=meeting-created');
   });
 
+  test('a failed activity refresh after a successful start does not report the start as failed', async () => {
+    rehydrate.mockImplementationOnce(async () => { throw new Error('snapshot unavailable'); });
+    await mount();
+    const start = controller.startRecording({ source: 'app_shell' });
+    startResult.resolve({ session_id: 'rehydrate-fails-session' });
+    await act(async () => { await start; });
+
+    expect(push).toHaveBeenCalledWith('/meeting-details?id=meeting-created');
+    expect(controller.feedback?.title).not.toBe('Recording could not start');
+  });
+
+  test('a bind that never settles does not hold the start lock, so Stop still works', async () => {
+    bindActiveRecordingMeeting.mockImplementationOnce(() => new Promise(() => {}));
+    await mount();
+    const start = controller.startRecording({ source: 'app_shell' });
+    startResult.resolve({ session_id: 'bind-hangs-session' });
+    const settled = await Promise.race([
+      start.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 50)),
+    ]);
+    expect(settled).toBe(true);
+    expect(createMeeting).toHaveBeenCalledTimes(1);
+
+    activityRecording = {
+      session_id: 'bind-hangs-session', meeting_id: null, status: 'recording', error: null,
+    };
+    recordingDuration = 30;
+    transcriptHistory = [{ id: 'one', text: 'kept', display_time: '00:01', audio_end_time: 1 }];
+    stopRecording.mockImplementationOnce(async () => { nativeStopCompleted = true; activityRecording = null; });
+    await act(async () => renderer!.update(<RecordingControllerProvider><Probe /></RecordingControllerProvider>));
+    await act(async () => { await controller.stopRecording(); });
+    expect(stopRecording).toHaveBeenCalledTimes(1);
+  });
+
+  test('a catalog refresh that never settles releases the lock with a retry', async () => {
+    lifecycleTimeouts.nonEssentialMs = 20;
+    activityRecording = {
+      session_id: 'refresh-hangs-session', meeting_id: 'meeting-refresh', status: 'recording', error: null,
+    };
+    recordingDuration = 30;
+    transcriptHistory = [{ id: 'one', text: 'kept', display_time: '00:01', audio_end_time: 1 }];
+    refetchMeetings.mockImplementationOnce(() => new Promise<void>(() => {}));
+    try {
+      await mount();
+      await act(async () => { await controller.stopRecording().catch(() => {}); });
+
+      expect(saveMeeting).toHaveBeenCalledTimes(1);
+      expect(controller.feedback?.title).toBe('Meeting needs attention');
+      expect(controller.canRetryFeedback).toBe(true);
+      expect(controller.command).toBeNull();
+    } finally {
+      lifecycleTimeouts.nonEssentialMs = 15_000;
+    }
+  });
+
+  test('a notes flush that never settles does not trap the stop', async () => {
+    lifecycleTimeouts.nonEssentialMs = 20;
+    activityRecording = {
+      session_id: 'flush-hangs-session', meeting_id: 'meeting-flush', status: 'recording', error: null,
+    };
+    flushNotesImpl = () => new Promise<void>(() => {});
+    try {
+      await mount();
+      await act(async () => { await controller.stopRecording().catch(() => {}); });
+
+      expect(controller.feedback?.title).toBe('Recording is still active');
+      expect(controller.canRetryFeedback).toBe(true);
+      expect(controller.command).toBeNull();
+    } finally {
+      lifecycleTimeouts.nonEssentialMs = 15_000;
+    }
+  });
+
   test('Return creates the meeting a recording is missing instead of failing', async () => {
     createMeeting.mockImplementationOnce(async () => { throw new Error('database busy'); });
     await mount();
@@ -370,6 +448,88 @@ describe('RecordingControllerProvider', () => {
     expect(createMeeting).toHaveBeenCalledTimes(2);
     expect(bindActiveRecordingMeeting).toHaveBeenCalledWith('missing-meeting-session', 'meeting-created');
     expect(push).toHaveBeenCalledWith('/meeting-details?id=meeting-created');
+  });
+
+  test('a second Return while the missing meeting is being created does not create another', async () => {
+    createMeeting.mockImplementationOnce(async () => { throw new Error('database busy'); });
+    await mount();
+    const start = controller.startRecording({ source: 'app_shell' });
+    startResult.resolve({ session_id: 'double-return-session' });
+    await act(async () => { await start; });
+
+    const creation = deferred<{ status: string; meeting_id: string }>();
+    createMeeting.mockImplementationOnce(() => creation.promise);
+    let first!: Promise<void>;
+    let second!: Promise<void>;
+    await act(async () => {
+      first = controller.returnToRecording();
+      second = controller.returnToRecording();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    creation.resolve({ status: 'created', meeting_id: 'meeting-created' });
+    await act(async () => { await Promise.all([first, second]); });
+
+    expect(createMeeting).toHaveBeenCalledTimes(2);
+  });
+
+  test('stopping while Return creates the meeting saves into that meeting', async () => {
+    createMeeting.mockImplementationOnce(async () => { throw new Error('database busy'); });
+    await mount();
+    const start = controller.startRecording({ source: 'app_shell' });
+    startResult.resolve({ session_id: 'return-then-stop-session' });
+    await act(async () => { await start; });
+
+    const creation = deferred<{ status: string; meeting_id: string }>();
+    createMeeting.mockImplementationOnce(() => creation.promise);
+    activityRecording = {
+      session_id: 'return-then-stop-session', meeting_id: null, status: 'recording', error: null,
+    };
+    recordingDuration = 30;
+    transcriptHistory = [{ id: 'one', text: 'kept', display_time: '00:01', audio_end_time: 1 }];
+    stopRecording.mockImplementationOnce(async () => {
+      nativeStopCompleted = true;
+      activityRecording = null;
+    });
+    await act(async () => renderer!.update(<RecordingControllerProvider><Probe /></RecordingControllerProvider>));
+    let returning!: Promise<void>;
+    let stopping!: Promise<void>;
+    await act(async () => {
+      returning = controller.returnToRecording();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      stopping = controller.stopRecording();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    creation.resolve({ status: 'created', meeting_id: 'meeting-from-return' });
+    await act(async () => { await Promise.all([returning, stopping]); });
+
+    expect(saveMeeting).toHaveBeenCalledTimes(1);
+    expect(saveMeeting.mock.calls[0]?.[4]).toBe('meeting-from-return');
+  });
+
+  test('a stale Retry after the recording was saved does not create another meeting', async () => {
+    createMeeting.mockImplementationOnce(async () => { throw new Error('database busy'); });
+    await mount();
+    const start = controller.startRecording({ source: 'app_shell' });
+    startResult.resolve({ session_id: 'stale-retry-session' });
+    await act(async () => { await start; });
+    expect(controller.feedback?.title).toBe('Recording started, but its meeting could not be prepared');
+
+    activityRecording = {
+      session_id: 'stale-retry-session', meeting_id: null, status: 'recording', error: null,
+    };
+    recordingDuration = 30;
+    transcriptHistory = [{ id: 'one', text: 'kept', display_time: '00:01', audio_end_time: 1 }];
+    stopRecording.mockImplementationOnce(async () => {
+      nativeStopCompleted = true;
+      activityRecording = null;
+    });
+    await act(async () => renderer!.update(<RecordingControllerProvider><Probe /></RecordingControllerProvider>));
+    await act(async () => { await controller.stopRecording(); });
+    expect(saveMeeting).toHaveBeenCalledTimes(1);
+
+    await act(async () => { await controller.retryFeedback(); });
+
+    expect(createMeeting).toHaveBeenCalledTimes(1);
   });
 
   test('opens the new meeting even when binding it to the native session fails', async () => {
@@ -451,6 +611,49 @@ describe('RecordingControllerProvider', () => {
     expect(claimRecordingRequest).toHaveBeenCalledWith('prompt-request', 'main-recording-controller');
     expect(startRecordingWithDevices.mock.calls[0]?.[3]).toBe('prompt-request');
     expect(acknowledgeRecordingRequest).not.toHaveBeenCalled();
+  });
+
+  test('settles a claimed request that finds a recording already in progress', async () => {
+    activityRecording = {
+      session_id: 'active-session', meeting_id: 'meeting-active', status: 'recording', error: null,
+    };
+    await mount();
+    await act(async () => {
+      requestCallback?.({
+        request_id: 'request-during-recording', source: 'meeting_prompt', status: 'pending',
+        claimed_by: null, started_session_id: null,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(claimRecordingRequest).toHaveBeenCalledWith('request-during-recording', 'main-recording-controller');
+    expect(startRecordingWithDevices).not.toHaveBeenCalled();
+    // Left claimed, the native side would refuse every later start with
+    // "Recording request is already claimed".
+    expect(acknowledgeRecordingRequest).toHaveBeenCalledTimes(1);
+    expect(acknowledgeRecordingRequest.mock.calls[0]?.slice(0, 2)).toEqual(['request-during-recording', false]);
+  });
+
+  test('settles a claimed request that arrives while another start is running', async () => {
+    await mount();
+    let userStart!: Promise<void>;
+    act(() => { userStart = controller.startRecording({ source: 'app_shell' }); });
+    await act(async () => {
+      requestCallback?.({
+        request_id: 'request-during-start', source: 'tray', status: 'pending',
+        claimed_by: null, started_session_id: null,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(claimRecordingRequest).toHaveBeenCalledWith('request-during-start', 'main-recording-controller');
+    expect(acknowledgeRecordingRequest).toHaveBeenCalledTimes(1);
+    expect(acknowledgeRecordingRequest.mock.calls[0]?.slice(0, 2)).toEqual(['request-during-start', false]);
+
+    startResult.resolve({ session_id: 'user-session' });
+    await act(async () => { await userStart; });
+    expect(startRecordingWithDevices).toHaveBeenCalledTimes(1);
+    expect(startRecordingWithDevices.mock.calls[0]?.[3]).toBeUndefined();
   });
 
   test('negative-acknowledges a prompt once when preflight fails before native start', async () => {
@@ -759,6 +962,70 @@ describe('RecordingControllerProvider', () => {
     expect(clearTranscripts).not.toHaveBeenCalled();
   });
 
+  test('a tray stop that lands while a start holds the lock is finalized once the lock frees', async () => {
+    nativeStopCompleted = true;
+    sessionStorage.setItem('active_recording_sessions', JSON.stringify([{
+      sessionId: 'tray-stopped-session', meetingId: 'tray-meeting', title: 'Tray meeting',
+      folderPath: '/recordings/tray', recordingSeconds: 60, recoveryMeetingId: 'recovery-current',
+    }]));
+    transcriptHistory = [{ id: 'one', text: 'kept', display_time: '00:01', audio_end_time: 1 }];
+    await mount();
+    let start!: Promise<void>;
+    act(() => { start = controller.startRecording({ source: 'app_shell' }); });
+
+    // The tray stop finishes while the start is still running: the snapshot
+    // effect's finalize is refused by the lock.
+    activitySnapshot = {
+      revision: 3,
+      recording: null,
+      activities: [{ task_id: 'tray-stopped-session', meeting_id: 'tray-meeting', kind: 'recording', status: 'ready' }],
+    };
+    await act(async () => {
+      renderer!.update(<RecordingControllerProvider><Probe /></RecordingControllerProvider>);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(saveMeeting).not.toHaveBeenCalled();
+
+    startResult.resolve({ session_id: 'next-session' });
+    await act(async () => {
+      await start;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(saveMeeting).toHaveBeenCalledTimes(1);
+    expect(saveMeeting.mock.calls[0]?.[4]).toBe('tray-meeting');
+  });
+
+  test('an older meeting finalized after a newer session started still marks its own recovery draft', async () => {
+    // Stopped from the tray, then a new recording started before the old one
+    // was finalized: the old one finalizes later, while the new one is latest.
+    nativeStopCompleted = true;
+    sessionStorage.setItem('active_recording_sessions', JSON.stringify([
+      {
+        sessionId: 'old-session', meetingId: 'old-meeting', title: 'Old meeting',
+        folderPath: '/recordings/old', recordingSeconds: 60, recoveryMeetingId: 'recovery-old',
+      },
+      {
+        sessionId: 'new-session', meetingId: 'new-meeting', title: 'New meeting',
+        folderPath: '/recordings/new', recordingSeconds: 5, recoveryMeetingId: 'recovery-current',
+      },
+    ]));
+    activitySnapshot = {
+      revision: 5,
+      recording: null,
+      activities: [{ task_id: 'old-session', meeting_id: 'old-meeting', kind: 'recording', status: 'ready' }],
+    };
+    transcriptHistory = [{ id: 'old', text: 'old content', display_time: '00:20', audio_end_time: 20 }];
+    await mount();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    expect(saveMeeting).toHaveBeenCalledTimes(1);
+    // Unmarked, recovery would offer the saved meeting again after a restart.
+    expect(markRecoveryMeetingSaved).toHaveBeenCalledWith('recovery-old');
+    expect(markRecoveryMeetingSaved).not.toHaveBeenCalledWith('recovery-current');
+    expect(storage.get('session:indexeddb_current_meeting_id')).toBe('recovery-current');
+  });
+
   test('retains the created meeting identity across a bind failure and remount', async () => {
     bindActiveRecordingMeeting.mockImplementationOnce(async () => { throw new Error('bind failed'); });
     await mount();
@@ -779,6 +1046,23 @@ describe('RecordingControllerProvider', () => {
     expect(createMeeting).toHaveBeenCalledTimes(1);
   });
 
+  test('stops even when the duration cannot be read first', async () => {
+    activityRecording = {
+      session_id: 'duration-fails-session', meeting_id: 'meeting-duration', status: 'recording', error: null,
+    };
+    recordingDuration = 30;
+    transcriptHistory = [{ id: 'one', text: 'kept', display_time: '00:01', audio_end_time: 1 }];
+    stopRecording.mockImplementationOnce(async () => { nativeStopCompleted = true; activityRecording = null; });
+    await mount();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    getRecordingState.mockImplementationOnce(async () => { throw new Error('state unavailable'); });
+
+    await act(async () => { await controller.stopRecording().catch(() => {}); });
+
+    expect(stopRecording).toHaveBeenCalledTimes(1);
+    expect(saveMeeting).toHaveBeenCalledTimes(1);
+  });
+
   test('does not call native stop when notes cannot flush and retains active truth', async () => {
     activityRecording = {
       session_id: 'active-session', meeting_id: 'meeting-active', status: 'recording', error: null,
@@ -793,6 +1077,42 @@ describe('RecordingControllerProvider', () => {
     expect(stopRecording).not.toHaveBeenCalled();
     expect(activityRecording.status).toBe('recording');
     expect(controller.feedback?.title).toBe('Recording is still active');
+  });
+
+  test('a stop while the native recording is still starting does not finalize the session', async () => {
+    // After a reload during the start, the page shows the starting recording
+    // with Stop available. IS_RECORDING is still false, so the native state
+    // reports is_recording false while the activity holds the session.
+    activityRecording = {
+      session_id: 'starting-session', meeting_id: null, status: 'starting', error: null,
+    };
+    getRecordingState.mockImplementation(async () => ({
+      is_recording: false, is_paused: false, is_active: false,
+      recording_duration: null, active_duration: null,
+      session_id: activityRecording?.session_id ?? null, active_meeting_id: null,
+    }));
+    stopRecording.mockImplementationOnce(async () => {
+      throw new Error('Recording is still starting. Stop it again in a moment.');
+    });
+    try {
+      await mount();
+      await act(async () => { await controller.stopRecording().catch(() => {}); });
+
+      expect(getTranscriptHistory).not.toHaveBeenCalled();
+      expect(saveMeeting).not.toHaveBeenCalled();
+      expect(controller.feedback?.title).toBe('Recording is still active');
+      expect(controller.canRetryFeedback).toBe(true);
+    } finally {
+      getRecordingState.mockImplementation(async () => ({
+        is_recording: Boolean(activityRecording),
+        is_paused: activityRecording?.status === 'paused',
+        is_active: Boolean(activityRecording),
+        recording_duration: recordingDuration,
+        active_duration: recordingDuration,
+        session_id: activityRecording?.session_id ?? null,
+        active_meeting_id: activityRecording?.meeting_id ?? null,
+      }));
+    }
   });
 
   test('keeps pause rejection scoped to command feedback without changing native state', async () => {

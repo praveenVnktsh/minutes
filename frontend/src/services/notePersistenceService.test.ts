@@ -429,4 +429,47 @@ describe('NotePersistenceService', () => {
     expect(service.getSnapshot(discarded).saveState).toBe('saved');
     expect([...storage.values.keys()].some((key) => key.includes('discarded'))).toBe(false);
   });
+
+  it('a stuck save for a document no longer on screen does not block navigation', async () => {
+    // A live-notes folder removed with a discarded meeting, say: its save
+    // fails for good. The global flush on navigation used to rethrow that
+    // for every navigation until the app restarted.
+    const stuck = liveNotesTarget('/recordings/gone');
+    const current = meetingNotesTarget('current');
+    const saved: string[] = [];
+    const service = new NotePersistenceService({
+      storage: memoryStorage(),
+      debounceMs: 60_000,
+      save: async (target) => {
+        if (noteDocumentId(target) === noteDocumentId(stuck)) throw new Error('folder is gone');
+        saved.push(noteDocumentId(target));
+      },
+    });
+    const leaveStuck = service.subscribeNotes(stuck, () => {});
+    service.saveNotes(stuck, document('typed before the folder went'));
+    await expect(service.flushNotes(stuck)).rejects.toThrow('folder is gone');
+    leaveStuck();
+
+    service.subscribeNotes(current, () => {});
+    service.saveNotes(current, document('the page being left'));
+
+    await expect(service.flushNotes()).resolves.toBeUndefined();
+    expect(saved).toEqual(['meeting:current']);
+    // Still unsaved and kept: a scoped flush or a new edit retries it.
+    expect(service.getSnapshot(stuck).saveState).toBe('error');
+    await expect(service.flushNotes(stuck)).rejects.toThrow('folder is gone');
+  });
+
+  it('still blocks leaving a page whose own notes cannot be saved', async () => {
+    const target = meetingNotesTarget('on-screen');
+    const service = new NotePersistenceService({
+      storage: memoryStorage(),
+      debounceMs: 60_000,
+      save: async () => { throw new Error('disk unavailable'); },
+    });
+    service.subscribeNotes(target, () => {});
+    service.saveNotes(target, document('unsaved on screen'));
+
+    await expect(service.flushNotes()).rejects.toThrow('disk unavailable');
+  });
 });

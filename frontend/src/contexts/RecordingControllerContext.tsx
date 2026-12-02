@@ -32,7 +32,7 @@ import {
   speechReadiness,
   type SpeechReadiness,
 } from '@/lib/speechModels';
-import { markDeferredMeetingForAutoSummary } from '@/lib/autoSummary';
+import { clearLegacyDeferredSummaries } from '@/lib/autoSummary';
 import { finalPassNotice, finalPassTookOver, finalPassWaitsForModels } from '@/lib/liveTranscriptionModels';
 import { toast } from 'sonner';
 import { showRecordingNotification } from '@/lib/recordingNotification';
@@ -141,6 +141,25 @@ interface LifecycleOperation {
 }
 
 class LifecycleBusyError extends Error {}
+
+/** How long a lifecycle operation waits on a step it can finish without. */
+export const lifecycleTimeouts = { nonEssentialMs: 15_000 };
+
+/**
+ * Rejects if `promise` has not settled in time. Used for steps awaited while
+ * the lifecycle lock is held (notes flushes, the catalog refresh): one that
+ * never settles would otherwise hold the lock, and every button, forever.
+ */
+function settleWithin<T>(promise: Promise<T>, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${what} did not finish in time.`)),
+      lifecycleTimeouts.nonEssentialMs,
+    );
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -366,6 +385,7 @@ export function RecordingControllerProvider({
   const [command, setCommand] = useState<RecordingCommand>(null);
   const [feedback, setFeedback] = useState<RecordingFeedbackState | null>(null);
   const [isRecoveryOpen, setIsRecoveryOpen] = useState(false);
+  const [lifecycleRevision, setLifecycleRevision] = useState(0);
   const lifecycleOperationRef = useRef<LifecycleOperation | null>(null);
   const sessionsRef = useRef(readPersistedSessions());
   const finalizationsRef = useRef(restoreFinalizations(sessionsRef.current));
@@ -377,6 +397,8 @@ export function RecordingControllerProvider({
   const stopHandlerRef = useRef<(options?: StopRecordingOptions) => Promise<void>>(async () => {});
   const finalizeHandlerRef = useRef<(sessionId: string, saveMeeting?: boolean) => Promise<void>>(async () => {});
   const retryActionRef = useRef<(() => Promise<void>) | null>(null);
+  const meetingCreationsRef = useRef(new Map<string, Promise<{ meetingId: string; title: string } | null>>());
+  const persistStartedSessionRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -471,50 +493,75 @@ export function RecordingControllerProvider({
     return speechReadiness(await speechModelsApi.status().catch(() => null));
   }, []);
 
-  const persistStartedSession = useCallback(async (session: SessionRecord): Promise<void> => {
-    let meetingId: string;
-    try {
-      session.folderPath ??= await recordingFolderPath();
-      session.recoveryMeetingId ??= sessionStorage.getItem('indexeddb_current_meeting_id');
-      sessionsRef.current.set(session.sessionId, session);
-      persistSessions(sessionsRef.current);
-      let existingMeetingId = session.meetingId;
-      if (!existingMeetingId) {
-        const created = await storageService.createMeeting(
-          session.title,
-          session.folderPath,
-          cachedDebugMode(),
+  /**
+   * Creates the session's meeting row unless it has one. Concurrent callers
+   * (the start, Return, Retry) share one creation, and it works on the
+   * session's current record, so a session that already has a meeting, or
+   * that was saved and finished meanwhile, never gets a second row. Reports
+   * its own failure (with a retry) and resolves to null; never rejects.
+   */
+  const ensureSessionMeeting = useCallback((sessionId: string): Promise<{ meetingId: string; title: string } | null> => {
+    const inFlight = meetingCreationsRef.current.get(sessionId);
+    if (inFlight) return inFlight;
+    const creation = (async () => {
+      const initial = sessionsRef.current.get(sessionId);
+      if (!initial) return null;
+      try {
+        const folderPath = initial.folderPath ?? await recordingFolderPath();
+        // The record may have been replaced or finished during that wait.
+        const session = sessionsRef.current.get(sessionId);
+        if (!session) return null;
+        session.folderPath ??= folderPath;
+        session.recoveryMeetingId ??= sessionStorage.getItem('indexeddb_current_meeting_id');
+        persistSessions(sessionsRef.current);
+        let meetingId = session.meetingId;
+        if (!meetingId) {
+          const created = await storageService.createMeeting(
+            session.title,
+            session.folderPath,
+            cachedDebugMode(),
+          );
+          if (!created.meeting_id) throw new Error('The meeting row was not created.');
+          meetingId = created.meeting_id;
+        }
+        session.meetingId = meetingId;
+        const current = sessionsRef.current.get(sessionId);
+        if (current) current.meetingId = meetingId;
+        sessionStorage.setItem(ACTIVE_MEETING_KEY, meetingId);
+        persistSessions(sessionsRef.current);
+        return { meetingId, title: session.title };
+      } catch (error) {
+        reportError(
+          'persistence',
+          initial.resumed
+            ? 'Recording resumed, but its meeting could not be prepared'
+            : 'Recording started, but its meeting could not be prepared',
+          `${messageOf(error)} Recording is still active and can be stopped safely.`,
+          undefined,
+          () => persistStartedSessionRef.current(sessionId),
         );
-        if (!created.meeting_id) throw new Error('The meeting row was not created.');
-        existingMeetingId = created.meeting_id;
+        return null;
       }
-      meetingId = existingMeetingId;
-      session.meetingId = meetingId;
-      sessionsRef.current.set(session.sessionId, session);
-      sessionStorage.setItem(ACTIVE_MEETING_KEY, meetingId);
-      persistSessions(sessionsRef.current);
-    } catch (error) {
-      reportError(
-        'persistence',
-        session.resumed
-          ? 'Recording resumed, but its meeting could not be prepared'
-          : 'Recording started, but its meeting could not be prepared',
-        `${messageOf(error)} Recording is still active and can be stopped safely.`,
-        undefined,
-        () => persistStartedSession(session),
-      );
-      return;
-    }
+    })().finally(() => {
+      if (meetingCreationsRef.current.get(sessionId) === creation) meetingCreationsRef.current.delete(sessionId);
+    });
+    meetingCreationsRef.current.set(sessionId, creation);
+    return creation;
+  }, [reportError]);
 
-    // The meeting exists, so open it. Nothing after this point may keep the
-    // user away from the meeting they are recording: a failed bind is
-    // re-attempted on rehydrate, and unsaved notes stay in their local draft.
+  // The meeting exists, so open it. Nothing here may keep the user away from
+  // the meeting they are recording: a failed bind is re-attempted on
+  // rehydrate, and unsaved notes stay in their local draft.
+  const openSessionMeeting = useCallback(async (
+    sessionId: string,
+    { meetingId, title }: { meetingId: string; title: string },
+  ): Promise<void> => {
     try {
-      await meetingActivityService.bindActiveRecordingMeeting(session.sessionId, meetingId);
+      await meetingActivityService.bindActiveRecordingMeeting(sessionId, meetingId);
     } catch (error) {
       console.warn('Could not bind the recording to its meeting yet:', error);
     }
-    setCurrentMeeting({ id: meetingId, title: session.title });
+    setCurrentMeeting({ id: meetingId, title });
     try {
       await flushNotes();
     } catch (error) {
@@ -524,10 +571,27 @@ export function RecordingControllerProvider({
     await refetchMeetings().catch((error) => {
       console.warn('Could not refresh the meetings list:', error);
     });
-  }, [refetchMeetings, reportError, router, setCurrentMeeting]);
+  }, [refetchMeetings, router, setCurrentMeeting]);
+
+  const persistStartedSession = useCallback(async (sessionId: string): Promise<void> => {
+    const prepared = await ensureSessionMeeting(sessionId);
+    if (prepared) await openSessionMeeting(sessionId, prepared);
+  }, [ensureSessionMeeting, openSessionMeeting]);
+  persistStartedSessionRef.current = persistStartedSession;
 
   const performStart = useCallback(async (options: StartRecordingOptions = {}) => {
+    let nativeStartInvoked = false;
+    let requestRejected = false;
+    // A claimed request must always be settled: the native start command
+    // refuses every later start while one stays claimed.
+    const rejectRequest = async (error: string) => {
+      if (!options.requestId || nativeStartInvoked || requestRejected) return;
+      requestRejected = true;
+      await meetingActivityService.acknowledgeRecordingRequest(options.requestId, false, error).catch(() => {});
+    };
+
     if (recording && ['starting', 'recording', 'paused', 'saving'].includes(recording.status)) {
+      await rejectRequest('A recording is already in progress.');
       if (recording.meeting_id) {
         await flushNotes().catch((error) => {
           console.warn('Could not save notes before returning to the recording:', error);
@@ -543,14 +607,6 @@ export function RecordingControllerProvider({
       localStorage.getItem(LIVE_TRANSCRIPTION_STORAGE_KEY),
       betaFeatures.liveTranscription,
     );
-
-    let nativeStartInvoked = false;
-    let requestRejected = false;
-    const rejectRequest = async (error: string) => {
-      if (!options.requestId || nativeStartInvoked || requestRejected) return;
-      requestRejected = true;
-      await meetingActivityService.acknowledgeRecordingRequest(options.requestId, false, error).catch(() => {});
-    };
 
     try {
       await invoke('set_live_transcription_enabled', { enabled: liveTranscription });
@@ -608,11 +664,18 @@ export function RecordingControllerProvider({
       setIsMeetingActive(true);
       // The meeting row comes first. The toast is cosmetic and once stalled
       // here, leaving an active recording with no meeting to open.
-      await persistStartedSession(session);
+      // The start holds the lifecycle lock (and the buttons) only until the
+      // meeting row exists. Opening it, the notes flush, the catalog refresh,
+      // the toast and the activity refresh are cosmetic: one that never
+      // settles must not keep Stop disabled, and a failed one is no failed start.
+      const prepared = await ensureSessionMeeting(session.sessionId);
+      if (prepared) void openSessionMeeting(session.sessionId, prepared);
       void showRecordingNotification().catch((error) => {
         console.warn('Could not show the recording notification:', error);
       });
-      await rehydrate();
+      void rehydrate().catch((error) => {
+        console.warn('Could not refresh the recording activity:', error);
+      });
     } catch (error) {
       const text = messageOf(error);
       await rejectRequest(text);
@@ -632,7 +695,8 @@ export function RecordingControllerProvider({
     betaFeatures.liveTranscription,
     checkModelReady,
     clearTranscripts,
-    persistStartedSession,
+    ensureSessionMeeting,
+    openSessionMeeting,
     recording,
     recordingState,
     rehydrate,
@@ -654,7 +718,11 @@ export function RecordingControllerProvider({
       return Promise.reject(new LifecycleBusyError(`Cannot ${kind} while ${active.kind} is in progress.`));
     }
     const promise = operation().finally(() => {
-      if (lifecycleOperationRef.current?.promise === promise) lifecycleOperationRef.current = null;
+      if (lifecycleOperationRef.current?.promise !== promise) return;
+      lifecycleOperationRef.current = null;
+      // Finalizations refused while this held the lock (a tray stop during a
+      // start, say) are attempted again now that it is free.
+      if (mountedRef.current) setLifecycleRevision((revision) => revision + 1);
     });
     lifecycleOperationRef.current = { kind, sessionId, promise };
     return promise;
@@ -680,6 +748,11 @@ export function RecordingControllerProvider({
       return refuse(active.kind === 'finalize'
         ? 'Finish saving the previous meeting before starting another.'
         : `Wait for ${active.kind} to finish before starting another meeting.`);
+    }
+    // Joining the start already running would leave this request claimed
+    // and never acknowledged; refusing it lets the handler settle it.
+    if (active && options.requestId) {
+      return Promise.reject(new LifecycleBusyError('A recording is already starting.'));
     }
     if (unfinished.length === 0) return runLifecycle('start', null, () => performStart(options));
     // A previous meeting whose saving failed gets one more try, but it never
@@ -728,6 +801,27 @@ export function RecordingControllerProvider({
       finalizationsRef.current.set(sessionId, state);
     }
     const finalization = state;
+    // Marks this session's recovery draft saved, so recovery never offers the
+    // meeting again. A session finalized after a newer one started (stopped
+    // from the tray, say) still marks its own draft; only the sessionStorage
+    // fallback, which belongs to the current session, needs ownership.
+    const markRecoveryDraftSaved = async (ownsCurrentSession: boolean): Promise<void> => {
+      if (finalization.markedSaved) return;
+      const currentRecoveryId = sessionStorage.getItem('indexeddb_current_meeting_id');
+      const recoveryMeetingId = session.recoveryMeetingId ?? (ownsCurrentSession ? currentRecoveryId : null);
+      if (!recoveryMeetingId) {
+        if (ownsCurrentSession) throw new Error('The recovery draft identity is unavailable.');
+        return;
+      }
+      // A record that picked up the current session's id by mistake must not
+      // mark the live recording's draft.
+      if (!ownsCurrentSession && recoveryMeetingId === currentRecoveryId) return;
+      session.recoveryMeetingId = recoveryMeetingId;
+      checkpointFinalization(session, finalization, sessionsRef.current);
+      await indexedDBService.markMeetingSavedStrict(recoveryMeetingId);
+      finalization.markedSaved = true;
+      checkpointFinalization(session, finalization, sessionsRef.current);
+    };
     const promise = (async () => {
       setCommand('finalize');
       recordingState.setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Finishing transcription...');
@@ -742,8 +836,12 @@ export function RecordingControllerProvider({
       }
 
       try {
-        if (session.folderPath) await flushNotes({ sessionId: session.folderPath });
-        if (session.meetingId) await flushNotes({ meetingId: session.meetingId });
+        // A meeting row being created for this session (by Return or Retry)
+        // is the row to save into; saving without it would create a second.
+        const creation = meetingCreationsRef.current.get(sessionId);
+        if (creation) session.meetingId ??= (await creation)?.meetingId ?? null;
+        if (session.folderPath) await settleWithin(flushNotes({ sessionId: session.folderPath }), 'Saving notes');
+        if (session.meetingId) await settleWithin(flushNotes({ meetingId: session.meetingId }), 'Saving notes');
         if (finalization.deferred === null) {
           finalization.deferred = shouldDeferTranscription(
             localStorage.getItem(LIVE_TRANSCRIPTION_STORAGE_KEY),
@@ -775,8 +873,8 @@ export function RecordingControllerProvider({
 
         const notesTarget = meetingNotesTarget(savedMeetingId);
         if (!finalization.notesAttached && session.folderPath) {
-          await flushNotes({ sessionId: session.folderPath });
-          await flushNotes({ meetingId: savedMeetingId });
+          await settleWithin(flushNotes({ sessionId: session.folderPath }), 'Saving notes');
+          await settleWithin(flushNotes({ meetingId: savedMeetingId }), 'Saving notes');
           const existingNotes = await notePersistenceService.loadNotes(notesTarget);
           if (existingNotes.loadState === 'error') throw existingNotes.loadError;
           if (!finalization.attachedNotesRead) {
@@ -796,7 +894,7 @@ export function RecordingControllerProvider({
             )
           ) {
             notePersistenceService.saveNotes(notesTarget, notesKeptAtHandoff(existingNotes.document, finalization.attachedNotes));
-            await flushNotes({ meetingId: savedMeetingId });
+            await settleWithin(flushNotes({ meetingId: savedMeetingId }), 'Saving notes');
           }
           finalization.notesAttached = true;
           checkpointFinalization(session, finalization, sessionsRef.current);
@@ -829,16 +927,7 @@ export function RecordingControllerProvider({
             checkpointFinalization(session, finalization, sessionsRef.current);
           }
           const ownsCurrentSession = latestSessionIdRef.current === sessionId;
-          if (ownsCurrentSession && !finalization.markedSaved) {
-            const recoveryMeetingId = session.recoveryMeetingId
-              ?? sessionStorage.getItem('indexeddb_current_meeting_id');
-            if (!recoveryMeetingId) throw new Error('The recovery draft identity is unavailable.');
-            session.recoveryMeetingId = recoveryMeetingId;
-            checkpointFinalization(session, finalization, sessionsRef.current);
-            await indexedDBService.markMeetingSavedStrict(recoveryMeetingId);
-            finalization.markedSaved = true;
-            checkpointFinalization(session, finalization, sessionsRef.current);
-          }
+          await markRecoveryDraftSaved(ownsCurrentSession);
           if (ownsCurrentSession) {
             localStorage.removeItem(LIVE_NOTES_FALLBACK_KEY);
             localStorage.removeItem(LIVE_NOTES_FALLBACK_FOLDER_KEY);
@@ -846,7 +935,7 @@ export function RecordingControllerProvider({
             sessionStorage.removeItem('indexeddb_current_meeting_id');
           }
           if (!finalization.catalogRefreshed) {
-            await refetchMeetings();
+            await settleWithin(refetchMeetings(), 'Refreshing the meetings list');
             finalization.catalogRefreshed = true;
             checkpointFinalization(session, finalization, sessionsRef.current);
           }
@@ -896,7 +985,6 @@ export function RecordingControllerProvider({
               provider: null,
             });
           }
-          markDeferredMeetingForAutoSummary(savedMeetingId);
           finalization.postProcessingStarted = true;
           checkpointFinalization(session, finalization, sessionsRef.current);
         } else if (!finalization.postProcessingStarted && finalPassTookOver(await startFinalPass(false))) {
@@ -913,8 +1001,6 @@ export function RecordingControllerProvider({
             window.dispatchEvent(new CustomEvent('meetily:meeting-ready-for-summary', {
               detail: { meetingId: savedMeetingId },
             }));
-          } else {
-            markDeferredMeetingForAutoSummary(savedMeetingId);
           }
           finalization.postProcessingStarted = true;
           checkpointFinalization(session, finalization, sessionsRef.current);
@@ -931,16 +1017,7 @@ export function RecordingControllerProvider({
         }
 
         const ownsCurrentSession = latestSessionIdRef.current === sessionId;
-        if (ownsCurrentSession && !finalization.markedSaved) {
-          const recoveryMeetingId = session.recoveryMeetingId
-            ?? sessionStorage.getItem('indexeddb_current_meeting_id');
-          if (!recoveryMeetingId) throw new Error('The recovery draft identity is unavailable.');
-          session.recoveryMeetingId = recoveryMeetingId;
-          checkpointFinalization(session, finalization, sessionsRef.current);
-          await indexedDBService.markMeetingSavedStrict(recoveryMeetingId);
-          finalization.markedSaved = true;
-          checkpointFinalization(session, finalization, sessionsRef.current);
-        }
+        await markRecoveryDraftSaved(ownsCurrentSession);
         if (ownsCurrentSession) {
           localStorage.removeItem(LIVE_NOTES_FALLBACK_KEY);
           localStorage.removeItem(LIVE_NOTES_FALLBACK_FOLDER_KEY);
@@ -949,7 +1026,7 @@ export function RecordingControllerProvider({
           setCurrentMeeting({ id: savedMeetingId, title: session.title });
         }
         if (!finalization.catalogRefreshed) {
-          await refetchMeetings();
+          await settleWithin(refetchMeetings(), 'Refreshing the meetings list');
           finalization.catalogRefreshed = true;
           checkpointFinalization(session, finalization, sessionsRef.current);
         }
@@ -1006,14 +1083,15 @@ export function RecordingControllerProvider({
         const folderPath = session?.folderPath ?? await recordingFolderPath();
         if (session) {
           session.folderPath = folderPath;
-          const nativeState = await recordingService.getRecordingState();
-          if (nativeState.session_id === sessionId && nativeState.recording_duration != null) {
+          // Only the duration is read here; failing to read it must not stop the stop.
+          const nativeState = await recordingService.getRecordingState().catch(() => null);
+          if (nativeState?.session_id === sessionId && nativeState.recording_duration != null) {
             session.recordingSeconds = nativeState.recording_duration;
           }
           persistSessions(sessionsRef.current);
         }
-        if (folderPath) await flushNotes({ sessionId: folderPath });
-        if (session?.meetingId) await flushNotes({ meetingId: session.meetingId });
+        if (folderPath) await settleWithin(flushNotes({ sessionId: folderPath }), 'Saving notes');
+        if (session?.meetingId) await settleWithin(flushNotes({ meetingId: session.meetingId }), 'Saving notes');
         const dataDir = await appDataDir();
         const savePath = `${dataDir}/recording-${new Date().toISOString().replace(/[:.]/g, '-')}.wav`;
         recordingState.setStatus(RecordingStatus.STOPPING, 'Stopping recording...');
@@ -1034,7 +1112,10 @@ export function RecordingControllerProvider({
             'recording',
             () => stopHandlerRef.current(options),
           );
-        } else if (nativeState.is_recording && nativeState.session_id === sessionId) {
+        } else if (nativeState.session_id === sessionId) {
+          // The native recorder still holds this session (starting, live or
+          // stopping), even when it is not capturing yet: finalizing it now
+          // would complete a meeting whose recording then carries on unsaved.
           reportError('capture', 'Recording is still active', error, 'recording', () => stopHandlerRef.current(options));
         } else {
           try {
@@ -1075,7 +1156,8 @@ export function RecordingControllerProvider({
         () => finalizeRecording(activity.task_id, true),
       ).catch(() => {});
     }
-  }, [finalizeRecording, recording, runLifecycle, snapshot.activities]);
+    // lifecycleRevision: re-run once the lock frees, for finalizations it refused.
+  }, [finalizeRecording, lifecycleRevision, recording, runLifecycle, snapshot.activities]);
 
   const performPause = useCallback(async () => {
     if (!recording || recording.status !== 'recording') return;
@@ -1141,7 +1223,7 @@ export function RecordingControllerProvider({
       // Create it now and open it; the recording keeps going either way.
       const session = latestSessionId ? sessionsRef.current.get(latestSessionId) : undefined;
       if (session) {
-        await persistStartedSession(session);
+        await persistStartedSession(session.sessionId);
         return;
       }
       reportError(
@@ -1286,6 +1368,7 @@ export function RecordingControllerProvider({
   useEffect(() => {
     if (recording || command) return;
     let disposed = false;
+    clearLegacyDeferredSummaries();
     void (async () => {
       await indexedDBService.deleteOldMeetings(7).catch(() => {});
       await indexedDBService.deleteSavedMeetings(24).catch(() => {});
