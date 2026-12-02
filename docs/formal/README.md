@@ -77,7 +77,7 @@ Three configurations, all `Fix*` on: `recording-lifecycle.cfg` (safety: 2 sessio
 | `CompletedMeansSaved` | holds | holds |
 | `ClaimSettles`: a claimed request is always acknowledged (else every start fails) | **violated** (bug 1) | holds |
 | `LockAlwaysReleased`, `CanAlwaysStop` with one hanging cosmetic step | **violated** (bug 4) | holds |
-| `EveryRecordingResolves`: every recording ends saved, discarded, or failed with a retry | **violated** (bug 7) | holds without failures; see residual 1 |
+| `EveryRecordingResolves`: every recording (and every start that failed after it began) ends saved, discarded, or failed with a retry that can succeed | **violated** (bugs 7 and 8) | holds |
 
 Bugs (each fixed in its own commit, with a failing test first):
 
@@ -89,10 +89,11 @@ Bugs (each fixed in its own commit, with a failing test first):
 6. A meeting finalized after a newer session started (tray stop, then tray start) never marked its recovery draft; recovery offered it again after a restart.
 7. A tray stop that landed while another operation held the lock was never finalized: the refusal was swallowed and nothing re-ran the snapshot effect.
 
-Residual findings, not fixed:
+8. A recording whose native start or stop ended with an error has no completed transcript history (`completed_snapshot_after_success` publishes only on success), so its finalization failed at the transcript read on every retry. Now (`FixLiveFallback`) it is saved from the live transcript in IndexedDB; the final pass replaces that when the audio exists, and with no transcript and no audio the meeting is kept only for its notes. The model marks such sessions `natErr`; `Doomed(s)` is a retry that can never succeed, which `EveryRecordingResolves` no longer accepts as resolved. A finalization that failed on this page is no longer rerun every time the lock frees (`mem = "failed"`), which looped on a lasting failure.
 
-1. A recording whose native start or stop ended with an error has no completed transcript history (`completed_snapshot_after_success` publishes only on success), so its finalization (outside deferred mode) fails at the transcript read on every retry. The meeting is offered for recovery after a restart, and a new start is never blocked, but the retry can never succeed. TLC shows the same shape for a start whose capture failed after the page saw it starting. Fixing it needs a decision on which transcript to trust (the live one in IndexedDB, or an empty one plus a forced final pass).
-2. A sweep item that is not a bug: `set_live_transcription_enabled` failing before the native start fails the start closed, acknowledges the request and offers New meeting again.
+Not a bug:
+
+1. A sweep item: `set_live_transcription_enabled` failing before the native start fails the start closed, acknowledges the request and offers New meeting again.
 
 ## Notes navigation: results
 

@@ -36,6 +36,7 @@ CONSTANTS
   FixStartLock,     \* the lock is not held across cosmetic awaits (the native notification part landed in #145)
   FixStopStarting,  \* a stop never finalizes a session the native recorder still holds
   FixRetryAfterLock, \* a finalization refused while the lock was busy is retried once it frees
+  FixLiveFallback,  \* an errored session (no native history) is saved from its live transcript
   FixMarkOwn        \* a finalization marks its own recovery entry even when a newer session is current
 
 NoSess == 0
@@ -62,6 +63,7 @@ VARIABLES
   folder,     \* sessions whose meeting folder is on disk
   recov,      \* IndexedDB recovery entry: "none" | "unsaved" | "marked"
   short,      \* the session turned out too short and empty (decided by the recording)
+  natErr,     \* sessions whose native start or stop ended in an error (no transcript history)
   \* ---- sessionStorage (survives reload, not quit) ----
   ss,         \* [present, meeting (meetingId known), p (finalization checkpoint 0..5), marked]
   \* ---- page memory (lost on reload) ----
@@ -70,7 +72,7 @@ VARIABLES
   pp, ppSid,            \* persistStartedSession calls
   tp, tpSid,            \* stop op
   fz, fzSid, fzOwner, fzRes,  \* finalizeRecording
-  mem,        \* finalizationsRef: "none" | "idle" | "running" | "done"
+  mem,        \* finalizationsRef: "none" | "idle" | "running" | "failed" (on this page) | "done"
   retryK, retryS,       \* retryActionRef
   hp,         \* request handler: "idle" | "claim"
   latest,     \* latestSessionIdRef
@@ -82,7 +84,7 @@ VARIABLES
   everLive
 
 nativeVars == <<natSt, natSid, nsPc, nsReq, nsCaller, nsSid, nstPc, nstCaller, terminal, bound, req, nextSid>>
-dbVars == <<rows, saved, discarded, folder, recov, short>>
+dbVars == <<rows, saved, discarded, folder, recov, short, natErr>>
 pageVars == <<lock, lockSid, sp, spReq, spDone, pp, ppSid, tp, tpSid, fz, fzSid, fzOwner, fzRes,
               mem, retryK, retryS, hp, latest, snapDirty, stopEvt, hung>>
 ctrVars == <<fails, hangs, reloads, restarts, trays, everLive>>
@@ -111,6 +113,7 @@ Init ==
   /\ terminal = {} /\ bound = {} /\ req = "none" /\ nextSid = 1
   /\ rows = [s \in Sess |-> 0] /\ saved = {} /\ discarded = {} /\ folder = {}
   /\ recov = [s \in Sess |-> "none"] /\ short = [s \in Sess |-> FALSE]
+  /\ natErr = {}
   /\ ss = [s \in Sess |-> NoRec]
   /\ lock = "none" /\ lockSid = NoSess
   /\ sp = "idle" /\ spReq = FALSE /\ spDone = {}
@@ -128,7 +131,7 @@ Init ==
 (* Refusals are LifecycleBusyError; reportError replaces the retry action.  *)
 (* A refused request is acknowledged as not accepted by the handler.        *)
 StartRecording(withReq, reqIfOk) ==
-  LET unfinished == {s \in Sess : mem[s] \in {"idle", "running"}}
+  LET unfinished == {s \in Sess : mem[s] \in {"idle", "running", "failed"}}
       running == \E s \in Sess : mem[s] = "running"
       refuse == /\ retryK' = "none" /\ retryS' = NoSess
                 /\ req' = IF withReq THEN "none" ELSE req
@@ -194,7 +197,7 @@ SpStep(next) == sp' = next
 \* Pre-start retry of earlier unfinished finalizations, one at a time, once each.
 SpRetryFin ==
   /\ sp = "retryfin" /\ "sp" \notin hung
-  /\ LET todo == {s \in Sess : mem[s] = "idle" /\ s \notin spDone} IN
+  /\ LET todo == {s \in Sess : mem[s] \in {"idle", "failed"} /\ s \notin spDone} IN
      IF todo = {} THEN /\ sp' = "early" /\ UNCHANGED <<fz, fzSid, fzOwner, fzRes, mem, spDone, ss>>
      ELSE \E s \in todo :
        IF ~ss[s].present
@@ -297,7 +300,7 @@ NsBegin ==
           /\ natSt' = "starting" /\ natSid' = nextSid /\ nsSid' = nextSid /\ nextSid' = nextSid + 1
           /\ \E b \in BOOLEAN : short' = [short EXCEPT ![nextSid] = b]
           /\ snapDirty' = TRUE
-  /\ UNCHANGED <<nsCaller, nstPc, nstCaller, terminal, bound, rows, saved, discarded, folder, recov, ss>>
+  /\ UNCHANGED <<nsCaller, nstPc, nstCaller, terminal, bound, rows, saved, discarded, folder, recov, ss, natErr>>
   /\ UNCHANGED <<lock, lockSid, sp, spReq, spDone, pp, ppSid, tp, tpSid, fz, fzSid, fzOwner, fzRes, mem, retryK, retryS, hp, latest, stopEvt, hung, ctrVars>>
 
 NsLive ==
@@ -307,10 +310,11 @@ NsLive ==
         /\ folder' = folder \cup {nsSid}
         /\ recov' = [recov EXCEPT ![nsSid] = "unsaved"]
         /\ req' = IF nsReq THEN "none" ELSE req          \* acknowledge(accepted = true)
-        /\ UNCHANGED <<terminal, natSid, fails>>
+        /\ UNCHANGED <<terminal, natSid, fails, natErr>>
      \/ /\ CanFail /\ Fail                                  \* capture failed to start
         /\ natSt' = "idle" /\ natSid' = NoSess /\ nsPc' = "ret_err"
         /\ terminal' = terminal \cup {nsSid}
+        /\ natErr' = natErr \cup {nsSid}
         /\ req' = IF nsReq THEN "none" ELSE req
         /\ UNCHANGED <<everLive, folder, recov>>
   /\ nsReq' = FALSE /\ snapDirty' = TRUE
@@ -321,7 +325,7 @@ NsLive ==
 NsNotify ==
   /\ nsPc = "notify" /\ "ns" \notin hung
   /\ \/ /\ nsPc' = "ret_ok" /\ UNCHANGED <<hangs, hung>>
-     \/ /\ ~FixStartLock    \* with the fix the notification is spawned, not awaited
+     \/ /\ ~FixStartLock    \* #145 detached it (lib.rs `detach`)
         /\ CanHang /\ Hang("ns") /\ UNCHANGED nsPc
   /\ UNCHANGED <<natSt, natSid, nsReq, nsCaller, nsSid, nstPc, nstCaller, terminal, bound, req, nextSid>>
   /\ UNCHANGED <<dbVars, ss, lock, lockSid, sp, spReq, spDone, pp, ppSid, tp, tpSid, fz, fzSid, fzOwner, fzRes, mem, retryK, retryS, hp, latest, snapDirty, stopEvt, fails, reloads, restarts, trays, everLive>>
@@ -339,11 +343,12 @@ NstTail ==
   /\ nstPc = "tail"
   /\ natSt' = "idle" /\ natSid' = NoSess
   /\ terminal' = terminal \cup {natSid}
-  /\ \/ /\ nstPc' = "ret_ok" /\ UNCHANGED fails
-     \/ /\ CanFail /\ Fail /\ nstPc' = "ret_err"
+  /\ \/ /\ nstPc' = "ret_ok" /\ UNCHANGED <<fails, natErr>>
+     \/ /\ CanFail /\ Fail /\ nstPc' = "ret_err"   \* the stop errored: no history is published
+        /\ natErr' = natErr \cup {natSid}
   /\ snapDirty' = TRUE
   /\ UNCHANGED <<nsPc, nsReq, nsCaller, nsSid, nstCaller, bound, req, nextSid>>
-  /\ UNCHANGED <<dbVars, ss, lock, lockSid, sp, spReq, spDone, pp, ppSid, tp, tpSid, fz, fzSid, fzOwner, fzRes, mem, retryK, retryS, hp, latest, stopEvt, hung, hangs, reloads, restarts, trays, everLive>>
+  /\ UNCHANGED <<rows, saved, discarded, folder, recov, short, ss, lock, lockSid, sp, spReq, spDone, pp, ppSid, tp, tpSid, fz, fzSid, fzOwner, fzRes, mem, retryK, retryS, hp, latest, stopEvt, hung, hangs, reloads, restarts, trays, everLive>>
 
 \* The tray emits recording-stop-complete after a successful stop.
 NstTrayDone ==
@@ -386,7 +391,7 @@ PpCreate(c) ==
         /\ retryK' = "persist" /\ retryS' = s
         /\ pp' = [pp EXCEPT ![c] = "idle"]
         /\ UNCHANGED <<rows, ss>>
-  /\ UNCHANGED <<nativeVars, saved, discarded, folder, recov, short, lock, lockSid, sp, spReq, spDone, ppSid, tp, tpSid, fz, fzSid, fzOwner, fzRes, mem, hp, latest, snapDirty, stopEvt, hung, hangs, reloads, restarts, trays, everLive>>
+  /\ UNCHANGED <<nativeVars, saved, discarded, folder, recov, short, natErr, lock, lockSid, sp, spReq, spDone, ppSid, tp, tpSid, fz, fzSid, fzOwner, fzRes, mem, hp, latest, snapDirty, stopEvt, hung, hangs, reloads, restarts, trays, everLive>>
 
 \* bindActiveRecordingMeeting: logged on failure, but awaited.
 PpBind(c) ==
@@ -442,7 +447,7 @@ UStop ==
 \* runLifecycle('finalize', s, finalizeRecording(s)) from a retry, the snapshot
 \* effect or the stop-complete listener. A refusal is swallowed.
 RunFinalize(s) ==
-  IF lock = "none" /\ fz = "idle" /\ mem[s] \in {"none", "idle"} /\ ss[s].present
+  IF lock = "none" /\ fz = "idle" /\ mem[s] \in {"none", "idle", "failed"} /\ ss[s].present
     THEN /\ lock' = "finalize" /\ lockSid' = s
          /\ fz' = "flush" /\ fzSid' = s /\ fzOwner' = "lock" /\ fzRes' = "none"
          /\ mem' = [mem EXCEPT ![s] = "running"]
@@ -547,14 +552,14 @@ TpDone ==
 FzOk(next) == fz' = next
 FzThrow ==   \* a deterministic throw (no failure budget)
   /\ fz' = "idle" /\ fzRes' = "fail"
-  /\ mem' = [mem EXCEPT ![fzSid] = "idle"]
+  /\ mem' = [mem EXCEPT ![fzSid] = "failed"]
   /\ retryK' = "fin" /\ retryS' = fzSid
   /\ lock' = IF fzOwner = "lock" THEN "none" ELSE lock
   /\ lockSid' = IF fzOwner = "lock" THEN NoSess ELSE lockSid
 FzFail ==
   /\ CanFail /\ Fail
   /\ fz' = "idle" /\ fzRes' = "fail"
-  /\ mem' = [mem EXCEPT ![fzSid] = "idle"]
+  /\ mem' = [mem EXCEPT ![fzSid] = "failed"]
   /\ retryK' = "fin" /\ retryS' = fzSid
   /\ lock' = IF fzOwner = "lock" THEN "none" ELSE lock
   /\ lockSid' = IF fzOwner = "lock" THEN NoSess ELSE lockSid
@@ -585,13 +590,18 @@ FzSave ==
   /\ ~(FixSingleFlight /\ CreatingMeeting(fzSid))
   /\ LET s == fzSid IN
      IF ss[s].p >= 2 THEN /\ FzOk("attach") /\ UNCHANGED <<ss, rows, saved, fzRes, mem, retryK, retryS, lock, lockSid, fails>>
+     \* readCompletedTranscripts: an errored start or stop never published its
+     \* history, so without FixLiveFallback this throws on every attempt. With
+     \* it, the live transcript (IndexedDB) is saved instead.
+     ELSE IF s \in natErr /\ ~FixLiveFallback
+       THEN /\ FzThrow /\ UNCHANGED <<ss, rows, saved, fails>>
      ELSE \/ /\ FzOk("attach")
              /\ rows' = IF ss[s].meeting THEN rows ELSE [rows EXCEPT ![s] = @ + 1]
              /\ saved' = saved \cup {s}
              /\ ss' = [ss EXCEPT ![s].p = 2, ![s].meeting = TRUE]
              /\ UNCHANGED <<fzRes, mem, retryK, retryS, lock, lockSid, fails>>
           \/ /\ FzFail /\ UNCHANGED <<ss, rows, saved>>
-  /\ UNCHANGED <<nativeVars, discarded, folder, recov, short, hangs, hung>> /\ FzCommon
+  /\ UNCHANGED <<nativeVars, discarded, folder, recov, short, natErr, hangs, hung>> /\ FzCommon
 
 FzAttach ==
   /\ fz = "attach" /\ "fz" \notin hung
@@ -612,7 +622,7 @@ FzAct ==
              /\ folder' = IF short[s] THEN folder \ {s} ELSE folder
              /\ UNCHANGED <<fzRes, mem, retryK, retryS, lock, lockSid, fails>>
           \/ /\ FzFail /\ UNCHANGED <<ss, discarded, folder>>
-  /\ UNCHANGED <<nativeVars, rows, saved, recov, short, hangs, hung>> /\ FzCommon
+  /\ UNCHANGED <<nativeVars, rows, saved, recov, short, natErr, hangs, hung>> /\ FzCommon
 
 \* markMeetingSavedStrict, only when this session owns the current one. With
 \* FixMarkOwn a finalization that knows its own recovery entry marks it
@@ -624,13 +634,17 @@ FzMark ==
      IN
      IF ~owns \/ ss[s].marked
        THEN /\ FzOk("refetch") /\ UNCHANGED <<ss, recov, fzRes, mem, retryK, retryS, lock, lockSid, fails>>
+     \* A live-transcript save whose session never had a draft (its start
+     \* failed) has nothing to mark.
+     ELSE IF recov[s] = "none" /\ FixLiveFallback /\ s \in natErr
+       THEN /\ FzOk("refetch") /\ UNCHANGED <<ss, recov, fzRes, mem, retryK, retryS, lock, lockSid, fails>>
      ELSE IF recov[s] = "none"   \* "The recovery draft identity is unavailable."
        THEN /\ FzThrow /\ UNCHANGED <<ss, recov, fails>>
      ELSE \/ /\ FzOk("refetch") /\ ss' = [ss EXCEPT ![s].marked = TRUE]
              /\ recov' = [recov EXCEPT ![s] = "marked"]
              /\ UNCHANGED <<fzRes, mem, retryK, retryS, lock, lockSid, fails>>
           \/ /\ FzFail /\ UNCHANGED <<ss, recov>>
-  /\ UNCHANGED <<nativeVars, rows, saved, discarded, folder, short, hangs, hung>> /\ FzCommon
+  /\ UNCHANGED <<nativeVars, rows, saved, discarded, folder, short, natErr, hangs, hung>> /\ FzCommon
 
 \* `await refetchMeetings()` (throws into the catch), then completion.
 FzRefetch ==
@@ -665,6 +679,8 @@ RecordingEffect ==
 SnapshotEffect ==
   /\ snapDirty
   /\ snapDirty' = FALSE
+  \* A session whose finalization failed on this page ("failed") is left to
+  \* its retry: rerunning it whenever the lock frees would loop.
   /\ LET cands == {s \in Sess : s \in terminal /\ ss[s].present /\ mem[s] \in {"none", "idle"}
                                  /\ (~RecActive \/ natSid = s)}
      IN IF cands = {} THEN UNCHANGED <<lock, lockSid, fz, fzSid, fzOwner, fzRes, mem>>
@@ -805,15 +821,21 @@ NoFinalizeWhileRecording == \A s \in Sess : mem[s] = "done" => ~(RecActive /\ na
 CompletedMeansSaved == \A s \in Sess : mem[s] = "done" => s \in saved
 
 (* Liveness *)
+\* A retry that can never succeed: an errored session's transcript read (or,
+\* for a failed start, its recovery draft) fails on every attempt.
+Doomed(s) == ~FixLiveFallback /\ s \in natErr /\ (ss[s].p < 2 \/ recov[s] = "none")
+
 Resolved(s) ==
   \/ mem[s] = "done"
   \/ (s \in saved /\ ~ss[s].present)   \* completed (its record is removed), also after a reload
   \/ s \in discarded
-  \/ (ss[s].present /\ mem[s] = "idle")       \* failed, with a retry available (Retry or the next start)
+  \/ (ss[s].present /\ mem[s] \in {"idle", "failed"} /\ ~Doomed(s))  \* failed, with a retry that can succeed
   \/ (~ss[s].present /\ recov[s] = "unsaved" /\ s \in folder)  \* after a quit: offered by recovery
+  \/ (~ss[s].present /\ s \notin everLive)  \* a failed start this page never held: nothing to finalize
 
-\* Every recording that went live is eventually saved, discarded, or failed with a retry.
-EveryRecordingResolves == \A s \in Sess : (s \in everLive) ~> Resolved(s)
+\* Every recording that went live, or whose start failed after it began, is
+\* eventually saved, discarded, or failed with a retry that can succeed.
+EveryRecordingResolves == \A s \in Sess : (s \in everLive \/ s \in natErr) ~> Resolved(s)
 
 \* The lock is always released again: the UI is never locked forever.
 LockAlwaysReleased == []<>(lock = "none")
