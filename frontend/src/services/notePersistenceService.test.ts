@@ -3,6 +3,7 @@ import type { LiveNotesDocument } from '@/lib/liveNotes';
 import {
   liveNotesTarget,
   meetingNotesTarget,
+  noteDocumentId,
   NotePersistenceService,
 } from './notePersistenceService';
 
@@ -319,6 +320,44 @@ describe('NotePersistenceService', () => {
 
     expect(afterCrash.getSnapshot(target).document?.rawMarkdown).toBe('new local draft');
     expect(afterCrash.getSnapshot(target).saveState).toBe('unsaved');
+  });
+
+  it('a scoped flush after a crash writes the unsaved crash draft before anything reads the disk', async () => {
+    // Found by model checking (docs/formal/notes-persistence.tla): after a
+    // crash nothing re-creates the live session's entry, so finalize's (and
+    // recovery's) flush saw no entry, attach_live_notes copied the older file
+    // and the last notes typed before the crash stayed in localStorage only.
+    const storage = memoryStorage();
+    const live = liveNotesTarget('/recordings/standup');
+    const meeting = meetingNotesTarget('standup');
+    const beforeCrash = new NotePersistenceService({ storage, debounceMs: 60_000 });
+    beforeCrash.saveNotes(live, document('typed just before the crash'));
+    beforeCrash.saveNotes(meeting, document('meeting edit before the crash'));
+
+    const saved: Array<[string, string | undefined]> = [];
+    const afterCrash = new NotePersistenceService({
+      storage,
+      save: async (target, value) => { saved.push([noteDocumentId(target), value.rawMarkdown]); },
+    });
+    await afterCrash.flushNotes({ sessionId: '/recordings/standup' });
+    await afterCrash.flushNotes({ meetingId: 'standup' });
+
+    expect(saved).toEqual([
+      ['live:/recordings/standup', 'typed just before the crash'],
+      ['meeting:standup', 'meeting edit before the crash'],
+    ]);
+    expect([...storage.values.keys()].filter((key) => key.startsWith(DRAFT_PREFIX))).toEqual([]);
+  });
+
+  it('a scoped flush with no crash draft creates no entry', async () => {
+    const saved: string[] = [];
+    const service = new NotePersistenceService({
+      storage: memoryStorage(),
+      save: async (target) => { saved.push(noteDocumentId(target)); },
+    });
+    await service.flushNotes({ meetingId: 'nothing-here' });
+    await service.flushNotes();
+    expect(saved).toEqual([]);
   });
 
   it('ignores a malformed recovery draft and loads the authoritative document', async () => {

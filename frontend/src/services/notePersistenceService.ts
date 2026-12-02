@@ -203,6 +203,11 @@ export class NotePersistenceService {
   };
 
   flushNotes = async (scope?: FlushNotesScope | NoteDocumentTarget): Promise<void> => {
+    // A document named by the scope may only exist as a crash draft (the app
+    // quit before it was written); restore it so it is written too.
+    for (const target of this.scopeTargets(scope)) {
+      if (!this.entries.has(noteDocumentId(target)) && this.hasDraft(target)) this.entry(target);
+    }
     const matching = [...this.entries.values()].filter((entry) => this.matches(entry.target, scope));
     const results = await Promise.allSettled(matching.map((entry) => this.flushEntry(entry)));
     const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
@@ -231,6 +236,24 @@ export class NotePersistenceService {
     if ('kind' in scope) this.removeDraft(scope);
     else if (scope.meetingId) this.removeDraft(meetingNotesTarget(scope.meetingId));
   };
+
+  /** The documents a flush scope names outright (a session's folder is its id). */
+  private scopeTargets(scope?: FlushNotesScope | NoteDocumentTarget): NoteDocumentTarget[] {
+    if (!scope) return [];
+    if ('kind' in scope) return [scope];
+    const targets: NoteDocumentTarget[] = [];
+    if (scope.meetingId) targets.push(meetingNotesTarget(scope.meetingId));
+    if (scope.sessionId) targets.push(liveNotesTarget(scope.sessionId));
+    return targets;
+  }
+
+  private hasDraft(target: NoteDocumentTarget): boolean {
+    try {
+      return Boolean(this.storage?.getItem(draftKey(target)));
+    } catch {
+      return false;
+    }
+  }
 
   private removeDraft(target: NoteDocumentTarget): void {
     try {
