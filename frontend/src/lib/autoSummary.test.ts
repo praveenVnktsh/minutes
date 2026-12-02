@@ -1,36 +1,42 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
 import {
   claimAutoSummaryJob,
-  consumeDeferredMeetingForAutoSummary,
   markDeferredMeetingForAutoSummary,
   releaseAutoSummaryJob,
 } from './autoSummary';
 
 const values = new Map<string, string>();
+let storageFull = false;
 Object.defineProperty(globalThis, 'localStorage', {
   configurable: true,
   value: {
     getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => values.set(key, value),
+    setItem: (key: string, value: string) => {
+      if (storageFull) throw new DOMException('quota', 'QuotaExceededError');
+      values.set(key, value);
+    },
+    removeItem: (key: string) => values.delete(key),
   },
 });
 
 describe('deferred auto-summary markers', () => {
-  beforeEach(() => values.clear());
-
-  test('persists and consumes a pending meeting once', () => {
-    markDeferredMeetingForAutoSummary('meeting-1');
-
-    expect(consumeDeferredMeetingForAutoSummary('meeting-1')).toBe(true);
-    expect(consumeDeferredMeetingForAutoSummary('meeting-1')).toBe(false);
+  beforeEach(() => {
+    values.clear();
+    storageFull = false;
   });
 
-  test('does not consume another pending meeting', () => {
-    markDeferredMeetingForAutoSummary('meeting-1');
-    markDeferredMeetingForAutoSummary('meeting-2');
+  // Nothing has read this list since #40 removed its consumer, so every
+  // deferred or final-pass recording added an id to localStorage for good,
+  // and with storage full the write threw inside the end of a recording.
+  test('marking meetings stores nothing and clears the old list', () => {
+    values.set('meetily:pending-deferred-auto-summaries', JSON.stringify(['old-1', 'old-2']));
+    for (let n = 0; n < 50; n += 1) markDeferredMeetingForAutoSummary(`meeting-${n}`);
+    expect(values.size).toBe(0);
+  });
 
-    expect(consumeDeferredMeetingForAutoSummary('meeting-1')).toBe(true);
-    expect(consumeDeferredMeetingForAutoSummary('meeting-2')).toBe(true);
+  test('a full localStorage never fails the end of a recording', () => {
+    storageFull = true;
+    expect(() => markDeferredMeetingForAutoSummary('meeting-1')).not.toThrow();
   });
 
   test('claims a terminal task once per committed model configuration', () => {
