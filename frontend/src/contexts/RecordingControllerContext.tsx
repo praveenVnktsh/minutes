@@ -142,6 +142,25 @@ interface LifecycleOperation {
 
 class LifecycleBusyError extends Error {}
 
+/** How long a lifecycle operation waits on a step it can finish without. */
+export const lifecycleTimeouts = { nonEssentialMs: 15_000 };
+
+/**
+ * Rejects if `promise` has not settled in time. Used for steps awaited while
+ * the lifecycle lock is held (notes flushes, the catalog refresh): one that
+ * never settles would otherwise hold the lock, and every button, forever.
+ */
+function settleWithin<T>(promise: Promise<T>, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${what} did not finish in time.`)),
+      lifecycleTimeouts.nonEssentialMs,
+    );
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -529,14 +548,13 @@ export function RecordingControllerProvider({
     return creation;
   }, [reportError]);
 
-  const persistStartedSession = useCallback(async (sessionId: string): Promise<void> => {
-    const prepared = await ensureSessionMeeting(sessionId);
-    if (!prepared) return;
-    const { meetingId, title } = prepared;
-
-    // The meeting exists, so open it. Nothing after this point may keep the
-    // user away from the meeting they are recording: a failed bind is
-    // re-attempted on rehydrate, and unsaved notes stay in their local draft.
+  // The meeting exists, so open it. Nothing here may keep the user away from
+  // the meeting they are recording: a failed bind is re-attempted on
+  // rehydrate, and unsaved notes stay in their local draft.
+  const openSessionMeeting = useCallback(async (
+    sessionId: string,
+    { meetingId, title }: { meetingId: string; title: string },
+  ): Promise<void> => {
     try {
       await meetingActivityService.bindActiveRecordingMeeting(sessionId, meetingId);
     } catch (error) {
@@ -552,7 +570,12 @@ export function RecordingControllerProvider({
     await refetchMeetings().catch((error) => {
       console.warn('Could not refresh the meetings list:', error);
     });
-  }, [ensureSessionMeeting, refetchMeetings, router, setCurrentMeeting]);
+  }, [refetchMeetings, router, setCurrentMeeting]);
+
+  const persistStartedSession = useCallback(async (sessionId: string): Promise<void> => {
+    const prepared = await ensureSessionMeeting(sessionId);
+    if (prepared) await openSessionMeeting(sessionId, prepared);
+  }, [ensureSessionMeeting, openSessionMeeting]);
   persistStartedSessionRef.current = persistStartedSession;
 
   const performStart = useCallback(async (options: StartRecordingOptions = {}) => {
@@ -640,13 +663,16 @@ export function RecordingControllerProvider({
       setIsMeetingActive(true);
       // The meeting row comes first. The toast is cosmetic and once stalled
       // here, leaving an active recording with no meeting to open.
-      await persistStartedSession(session.sessionId);
+      // The start holds the lifecycle lock (and the buttons) only until the
+      // meeting row exists. Opening it, the notes flush, the catalog refresh,
+      // the toast and the activity refresh are cosmetic: one that never
+      // settles must not keep Stop disabled, and a failed one is no failed start.
+      const prepared = await ensureSessionMeeting(session.sessionId);
+      if (prepared) void openSessionMeeting(session.sessionId, prepared);
       void showRecordingNotification().catch((error) => {
         console.warn('Could not show the recording notification:', error);
       });
-      // The recording is running and its meeting is open: a failed refresh of
-      // the activity snapshot is not a failed start.
-      await rehydrate().catch((error) => {
+      void rehydrate().catch((error) => {
         console.warn('Could not refresh the recording activity:', error);
       });
     } catch (error) {
@@ -668,7 +694,8 @@ export function RecordingControllerProvider({
     betaFeatures.liveTranscription,
     checkModelReady,
     clearTranscripts,
-    persistStartedSession,
+    ensureSessionMeeting,
+    openSessionMeeting,
     recording,
     recordingState,
     rehydrate,
@@ -787,8 +814,8 @@ export function RecordingControllerProvider({
         // is the row to save into; saving without it would create a second.
         const creation = meetingCreationsRef.current.get(sessionId);
         if (creation) session.meetingId ??= (await creation)?.meetingId ?? null;
-        if (session.folderPath) await flushNotes({ sessionId: session.folderPath });
-        if (session.meetingId) await flushNotes({ meetingId: session.meetingId });
+        if (session.folderPath) await settleWithin(flushNotes({ sessionId: session.folderPath }), 'Saving notes');
+        if (session.meetingId) await settleWithin(flushNotes({ meetingId: session.meetingId }), 'Saving notes');
         if (finalization.deferred === null) {
           finalization.deferred = shouldDeferTranscription(
             localStorage.getItem(LIVE_TRANSCRIPTION_STORAGE_KEY),
@@ -820,8 +847,8 @@ export function RecordingControllerProvider({
 
         const notesTarget = meetingNotesTarget(savedMeetingId);
         if (!finalization.notesAttached && session.folderPath) {
-          await flushNotes({ sessionId: session.folderPath });
-          await flushNotes({ meetingId: savedMeetingId });
+          await settleWithin(flushNotes({ sessionId: session.folderPath }), 'Saving notes');
+          await settleWithin(flushNotes({ meetingId: savedMeetingId }), 'Saving notes');
           const existingNotes = await notePersistenceService.loadNotes(notesTarget);
           if (existingNotes.loadState === 'error') throw existingNotes.loadError;
           if (!finalization.attachedNotesRead) {
@@ -841,7 +868,7 @@ export function RecordingControllerProvider({
             )
           ) {
             notePersistenceService.saveNotes(notesTarget, notesKeptAtHandoff(existingNotes.document, finalization.attachedNotes));
-            await flushNotes({ meetingId: savedMeetingId });
+            await settleWithin(flushNotes({ meetingId: savedMeetingId }), 'Saving notes');
           }
           finalization.notesAttached = true;
           checkpointFinalization(session, finalization, sessionsRef.current);
@@ -891,7 +918,7 @@ export function RecordingControllerProvider({
             sessionStorage.removeItem('indexeddb_current_meeting_id');
           }
           if (!finalization.catalogRefreshed) {
-            await refetchMeetings();
+            await settleWithin(refetchMeetings(), 'Refreshing the meetings list');
             finalization.catalogRefreshed = true;
             checkpointFinalization(session, finalization, sessionsRef.current);
           }
@@ -994,7 +1021,7 @@ export function RecordingControllerProvider({
           setCurrentMeeting({ id: savedMeetingId, title: session.title });
         }
         if (!finalization.catalogRefreshed) {
-          await refetchMeetings();
+          await settleWithin(refetchMeetings(), 'Refreshing the meetings list');
           finalization.catalogRefreshed = true;
           checkpointFinalization(session, finalization, sessionsRef.current);
         }
@@ -1057,8 +1084,8 @@ export function RecordingControllerProvider({
           }
           persistSessions(sessionsRef.current);
         }
-        if (folderPath) await flushNotes({ sessionId: folderPath });
-        if (session?.meetingId) await flushNotes({ meetingId: session.meetingId });
+        if (folderPath) await settleWithin(flushNotes({ sessionId: folderPath }), 'Saving notes');
+        if (session?.meetingId) await settleWithin(flushNotes({ meetingId: session.meetingId }), 'Saving notes');
         const dataDir = await appDataDir();
         const savePath = `${dataDir}/recording-${new Date().toISOString().replace(/[:.]/g, '-')}.wav`;
         recordingState.setStatus(RecordingStatus.STOPPING, 'Stopping recording...');

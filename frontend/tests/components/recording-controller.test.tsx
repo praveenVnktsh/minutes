@@ -273,7 +273,7 @@ const recovery = {
 };
 mock.module('../../src/hooks/useTranscriptRecovery', () => ({ useTranscriptRecovery: () => recovery }));
 
-const { RecordingControllerProvider, useRecordingController } = await import('../../src/contexts/RecordingControllerContext');
+const { RecordingControllerProvider, useRecordingController, lifecycleTimeouts } = await import('../../src/contexts/RecordingControllerContext');
 const { RecordingControllerFeedback } = await import('../../src/components/RecordingControllerFeedback');
 type Controller = ReturnType<typeof useRecordingController>;
 let controller: Controller;
@@ -366,6 +366,68 @@ describe('RecordingControllerProvider', () => {
 
     expect(push).toHaveBeenCalledWith('/meeting-details?id=meeting-created');
     expect(controller.feedback?.title).not.toBe('Recording could not start');
+  });
+
+  test('a bind that never settles does not hold the start lock, so Stop still works', async () => {
+    bindActiveRecordingMeeting.mockImplementationOnce(() => new Promise(() => {}));
+    await mount();
+    const start = controller.startRecording({ source: 'app_shell' });
+    startResult.resolve({ session_id: 'bind-hangs-session' });
+    const settled = await Promise.race([
+      start.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 50)),
+    ]);
+    expect(settled).toBe(true);
+    expect(createMeeting).toHaveBeenCalledTimes(1);
+
+    activityRecording = {
+      session_id: 'bind-hangs-session', meeting_id: null, status: 'recording', error: null,
+    };
+    recordingDuration = 30;
+    transcriptHistory = [{ id: 'one', text: 'kept', display_time: '00:01', audio_end_time: 1 }];
+    stopRecording.mockImplementationOnce(async () => { nativeStopCompleted = true; activityRecording = null; });
+    await act(async () => renderer!.update(<RecordingControllerProvider><Probe /></RecordingControllerProvider>));
+    await act(async () => { await controller.stopRecording(); });
+    expect(stopRecording).toHaveBeenCalledTimes(1);
+  });
+
+  test('a catalog refresh that never settles releases the lock with a retry', async () => {
+    lifecycleTimeouts.nonEssentialMs = 20;
+    activityRecording = {
+      session_id: 'refresh-hangs-session', meeting_id: 'meeting-refresh', status: 'recording', error: null,
+    };
+    recordingDuration = 30;
+    transcriptHistory = [{ id: 'one', text: 'kept', display_time: '00:01', audio_end_time: 1 }];
+    refetchMeetings.mockImplementationOnce(() => new Promise<void>(() => {}));
+    try {
+      await mount();
+      await act(async () => { await controller.stopRecording().catch(() => {}); });
+
+      expect(saveMeeting).toHaveBeenCalledTimes(1);
+      expect(controller.feedback?.title).toBe('Meeting needs attention');
+      expect(controller.canRetryFeedback).toBe(true);
+      expect(controller.command).toBeNull();
+    } finally {
+      lifecycleTimeouts.nonEssentialMs = 15_000;
+    }
+  });
+
+  test('a notes flush that never settles does not trap the stop', async () => {
+    lifecycleTimeouts.nonEssentialMs = 20;
+    activityRecording = {
+      session_id: 'flush-hangs-session', meeting_id: 'meeting-flush', status: 'recording', error: null,
+    };
+    flushNotesImpl = () => new Promise<void>(() => {});
+    try {
+      await mount();
+      await act(async () => { await controller.stopRecording().catch(() => {}); });
+
+      expect(controller.feedback?.title).toBe('Recording is still active');
+      expect(controller.canRetryFeedback).toBe(true);
+      expect(controller.command).toBeNull();
+    } finally {
+      lifecycleTimeouts.nonEssentialMs = 15_000;
+    }
   });
 
   test('Return creates the meeting a recording is missing instead of failing', async () => {
