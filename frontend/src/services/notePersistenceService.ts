@@ -39,7 +39,7 @@ interface NoteEntry extends NotePersistenceSnapshot {
 }
 
 export interface NotePersistenceDependencies {
-  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+  storage?: DraftStorage;
   load?: (target: NoteDocumentTarget) => Promise<LiveNotesDocument | null>;
   save?: (target: NoteDocumentTarget, document: LiveNotesDocument) => Promise<void>;
   debounceMs?: number;
@@ -74,7 +74,11 @@ function draftKey(target: NoteDocumentTarget): string {
   return `${DRAFT_KEY_PREFIX}.${encodeURIComponent(noteDocumentId(target))}`;
 }
 
-function browserStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | undefined {
+/** Where crash-recovery drafts live. `key`/`length` (localStorage has them) let
+ * saved drafts be found and dropped. */
+type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> & Partial<Pick<Storage, 'key' | 'length'>>;
+
+function browserStorage(): DraftStorage | undefined {
   return typeof localStorage === 'undefined' ? undefined : localStorage;
 }
 
@@ -110,7 +114,7 @@ async function saveToTauri(target: NoteDocumentTarget, document: LiveNotesDocume
 
 export class NotePersistenceService {
   private readonly entries = new Map<string, NoteEntry>();
-  private readonly storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+  private readonly storage?: DraftStorage;
   private readonly loadDocument: (target: NoteDocumentTarget) => Promise<LiveNotesDocument | null>;
   private readonly saveDocument: (target: NoteDocumentTarget, document: LiveNotesDocument) => Promise<void>;
   private readonly debounceMs: number;
@@ -120,6 +124,9 @@ export class NotePersistenceService {
     this.loadDocument = dependencies.load ?? loadFromTauri;
     this.saveDocument = dependencies.save ?? saveToTauri;
     this.debounceMs = dependencies.debounceMs ?? 200;
+    // Drafts of notes that reached disk used to be kept forever, one per
+    // meeting, until localStorage filled up.
+    this.dropSavedDrafts();
   }
 
   getSnapshot = (target: NoteDocumentTarget): NotePersistenceSnapshot => this.entry(target);
@@ -289,25 +296,81 @@ export class NotePersistenceService {
     }
   }
 
+  /**
+   * Keeps the crash-recovery copy in step with the document: written while a
+   * revision is not on disk yet, removed once it is. The copy is a safety net
+   * only; failing to write it never fails a save (a full localStorage must
+   * not stop navigation or the end of a recording).
+   */
   private persistDraft(entry: NoteEntry): boolean {
     if (!this.storage || !entry.document) {
       entry.draftPersistPending = false;
       return true;
     }
-    try {
-      const envelope: DraftEnvelope = {
-        revision: entry.revision,
-        acknowledgedRevision: entry.acknowledgedRevision,
-        document: entry.document,
-      };
-      this.storage.setItem(draftKey(entry.target), JSON.stringify(envelope));
+    const key = draftKey(entry.target);
+    if (entry.revision <= entry.acknowledgedRevision) {
+      try {
+        this.storage.removeItem(key);
+      } catch {
+        // Nothing to protect: the notes are on disk.
+      }
       entry.draftPersistPending = false;
       return true;
-    } catch (error) {
-      entry.draftPersistPending = true;
-      entry.saveError = error;
-      entry.saveState = 'error';
-      return false;
+    }
+    const envelope: DraftEnvelope = {
+      revision: entry.revision,
+      acknowledgedRevision: entry.acknowledgedRevision,
+      document: entry.document,
+    };
+    const raw = JSON.stringify(envelope);
+    try {
+      this.storage.setItem(key, raw);
+      entry.draftPersistPending = false;
+      return true;
+    } catch {
+      // Usually a full localStorage: make room by dropping drafts already on
+      // disk, then try once more.
+      this.dropSavedDrafts();
+      try {
+        this.storage.setItem(key, raw);
+        entry.draftPersistPending = false;
+        return true;
+      } catch (error) {
+        entry.draftPersistPending = true;
+        console.warn('Could not keep a crash copy of the notes; they are still saved to disk:', error);
+        return false;
+      }
+    }
+  }
+
+  /** Removes drafts whose notes are already on disk (and unreadable ones). */
+  private dropSavedDrafts(): void {
+    const storage = this.storage;
+    if (!storage?.key || typeof storage.length !== 'number') return;
+    const unsavedInMemory = new Set(
+      [...this.entries.values()]
+        .filter((entry) => entry.revision > entry.acknowledgedRevision)
+        .map((entry) => draftKey(entry.target)),
+    );
+    try {
+      const keys: string[] = [];
+      for (let index = 0; index < storage.length; index += 1) {
+        const key = storage.key(index);
+        if (key?.startsWith(`${DRAFT_KEY_PREFIX}.`) && !unsavedInMemory.has(key)) keys.push(key);
+      }
+      for (const key of keys) {
+        let saved = true;
+        try {
+          const draft = JSON.parse(storage.getItem(key) ?? 'null') as DraftEnvelope | null;
+          saved = !draft || !Number.isFinite(draft.revision)
+            || draft.revision <= (draft.acknowledgedRevision ?? 0);
+        } catch {
+          saved = true;
+        }
+        if (saved) storage.removeItem(key);
+      }
+    } catch {
+      // Storage unavailable: nothing to clean.
     }
   }
 
@@ -350,7 +413,9 @@ export class NotePersistenceService {
       entry.saveTimer = null;
     }
     await this.drainWrites(entry);
-    if (entry.draftPersistPending && !this.persistDraft(entry)) throw entry.saveError;
+    // The notes are on disk now; a crash copy that could not be written
+    // doesn't matter any more and must not fail the flush.
+    if (entry.draftPersistPending) this.persistDraft(entry);
     if (entry.revision === entry.acknowledgedRevision) entry.saveState = 'saved';
     this.emit(entry);
   }
