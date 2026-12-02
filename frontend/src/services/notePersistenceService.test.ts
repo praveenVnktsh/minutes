@@ -16,14 +16,28 @@ function document(text: string): LiveNotesDocument {
   };
 }
 
-function memoryStorage() {
+function memoryStorage(capacity = Infinity) {
   const values = new Map<string, string>();
+  const used = () => [...values].reduce((total, [key, value]) => total + key.length + value.length, 0);
   return {
     values,
     getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => { values.set(key, value); },
+    setItem: (key: string, value: string) => {
+      const previous = values.get(key);
+      const next = used() - (previous === undefined ? 0 : key.length + previous.length) + key.length + value.length;
+      if (next > capacity) throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+      values.set(key, value);
+    },
     removeItem: (key: string) => { values.delete(key); },
+    get length() { return values.size; },
+    key: (index: number) => [...values.keys()][index] ?? null,
   };
+}
+
+const DRAFT_PREFIX = 'meetily.notes.draft.v2.';
+
+function draftEnvelope(text: string, revision: number, acknowledgedRevision: number): string {
+  return JSON.stringify({ revision, acknowledgedRevision, document: document(text) });
 }
 
 function deferred<T>() {
@@ -188,32 +202,81 @@ describe('NotePersistenceService', () => {
     expect(service.getSnapshot(target).saveState).toBe('saved');
   });
 
-  it('retries a failed recovery-envelope write after native persistence succeeded', async () => {
-    const storage = memoryStorage();
-    let rejectWrites = true;
+  it('a full browser storage never blocks a flush once the notes are saved', async () => {
+    // The recovery draft is only a crash copy. When localStorage is full the
+    // draft write fails, but the notes reached the database, so navigating
+    // away and stopping a recording must not be refused.
+    const saved: string[] = [];
     const service = new NotePersistenceService({
       storage: {
-        getItem: storage.getItem,
-        removeItem: storage.removeItem,
-        setItem: (key, value) => {
-          if (rejectWrites) throw new Error('quota exceeded');
-          storage.setItem(key, value);
-        },
+        getItem: () => null,
+        removeItem: () => {},
+        setItem: () => { throw new DOMException('The quota has been exceeded.', 'QuotaExceededError'); },
       },
       debounceMs: 60_000,
-      save: async () => {},
+      save: async (_target, value) => { saved.push(value.rawMarkdown ?? ''); },
     });
-    const target = meetingNotesTarget('storage-retry');
-    service.saveNotes(target, document('durable after retry'));
+    const target = meetingNotesTarget('storage-full');
+    service.saveNotes(target, document('saved despite full storage'));
+    expect(service.getSnapshot(target).saveState).not.toBe('error');
 
-    await expect(service.flushNotes(target)).rejects.toThrow('quota exceeded');
-    expect(service.getSnapshot(target).saveState).toBe('error');
-    expect(service.getSnapshot(target).acknowledgedRevision).toBe(1);
+    await service.flushNotes(target);
+    await service.flushNotes();
 
-    rejectWrites = false;
-    await service.retryNotes(target);
+    expect(saved).toEqual(['saved despite full storage']);
     expect(service.getSnapshot(target).saveState).toBe('saved');
-    expect([...storage.values.values()].join('')).toContain('durable after retry');
+  });
+
+  it('removes the recovery draft once the notes are saved', async () => {
+    const storage = memoryStorage();
+    const service = new NotePersistenceService({ storage, debounceMs: 60_000, save: async () => {} });
+    const target = meetingNotesTarget('cleanup');
+    service.saveNotes(target, document('typed'));
+    expect([...storage.values.values()].join('')).toContain('typed');
+
+    await service.flushNotes(target);
+
+    expect(storage.values.size).toBe(0);
+  });
+
+  it('keeps the recovery draft while the notes are not saved', async () => {
+    const storage = memoryStorage();
+    const service = new NotePersistenceService({
+      storage,
+      debounceMs: 60_000,
+      save: async () => { throw new Error('disk full'); },
+    });
+    const target = meetingNotesTarget('unsaved');
+    service.saveNotes(target, document('not on disk yet'));
+
+    await expect(service.flushNotes(target)).rejects.toThrow('disk full');
+    expect([...storage.values.values()].join('')).toContain('not on disk yet');
+  });
+
+  it('drops drafts that were already saved when it starts, keeping unsaved ones', () => {
+    const storage = memoryStorage();
+    storage.setItem(`${DRAFT_PREFIX}meeting%3Asaved`, draftEnvelope('old saved copy', 3, 3));
+    storage.setItem(`${DRAFT_PREFIX}meeting%3Aunsaved`, draftEnvelope('crash copy', 4, 2));
+    storage.setItem('unrelated', 'keep me');
+
+    new NotePersistenceService({ storage, debounceMs: 60_000 });
+
+    expect([...storage.values.keys()].sort()).toEqual([`${DRAFT_PREFIX}meeting%3Aunsaved`, 'unrelated']);
+  });
+
+  it('makes room for an unsaved draft by dropping saved ones', () => {
+    const storage = memoryStorage(3_000); // the new draft (~1.9k) fits only once the old one (~3.6k) is gone
+    const bulky = 'x'.repeat(1_200);
+    storage.values.set(`${DRAFT_PREFIX}meeting%3Aold`, draftEnvelope(bulky, 1, 1));
+    // Saved drafts left by an older version, found when the storage is full.
+    const service = new NotePersistenceService({ storage, debounceMs: 60_000, save: async () => {} });
+    storage.values.set(`${DRAFT_PREFIX}meeting%3Aold`, draftEnvelope(bulky, 1, 1));
+    const target = meetingNotesTarget('new');
+
+    service.saveNotes(target, document('y'.repeat(600)));
+
+    expect(storage.values.has(`${DRAFT_PREFIX}meeting%3Aold`)).toBe(false);
+    expect([...storage.values.values()].join('')).toContain('y'.repeat(600));
   });
 
   it('scopes recovery drafts and flushes to their document identity', async () => {
@@ -237,9 +300,9 @@ describe('NotePersistenceService', () => {
 
     const recoveredService = new NotePersistenceService({ storage, debounceMs: 60_000 });
     expect(recoveredService.getSnapshot(meetingOne).document?.rawMarkdown).toBe('meeting one');
-    expect(recoveredService.getSnapshot(meetingTwo).document?.rawMarkdown).toBe('meeting two');
     expect(recoveredService.getSnapshot(meetingOne).saveState).toBe('unsaved');
-    expect(recoveredService.getSnapshot(meetingTwo).saveState).toBe('saved');
+    // Meeting two was saved, so it has no crash copy left; it loads from disk.
+    expect(recoveredService.getSnapshot(meetingTwo).document).toBeNull();
   });
 
   it('prefers an unsaved crash-recovery draft over an older disk document', async () => {
