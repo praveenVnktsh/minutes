@@ -1078,8 +1078,9 @@ export function RecordingControllerProvider({
         const folderPath = session?.folderPath ?? await recordingFolderPath();
         if (session) {
           session.folderPath = folderPath;
-          const nativeState = await recordingService.getRecordingState();
-          if (nativeState.session_id === sessionId && nativeState.recording_duration != null) {
+          // Only the duration is read here; failing to read it must not stop the stop.
+          const nativeState = await recordingService.getRecordingState().catch(() => null);
+          if (nativeState?.session_id === sessionId && nativeState.recording_duration != null) {
             session.recordingSeconds = nativeState.recording_duration;
           }
           persistSessions(sessionsRef.current);

@@ -977,6 +977,23 @@ describe('RecordingControllerProvider', () => {
     expect(createMeeting).toHaveBeenCalledTimes(1);
   });
 
+  test('stops even when the duration cannot be read first', async () => {
+    activityRecording = {
+      session_id: 'duration-fails-session', meeting_id: 'meeting-duration', status: 'recording', error: null,
+    };
+    recordingDuration = 30;
+    transcriptHistory = [{ id: 'one', text: 'kept', display_time: '00:01', audio_end_time: 1 }];
+    stopRecording.mockImplementationOnce(async () => { nativeStopCompleted = true; activityRecording = null; });
+    await mount();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    getRecordingState.mockImplementationOnce(async () => { throw new Error('state unavailable'); });
+
+    await act(async () => { await controller.stopRecording().catch(() => {}); });
+
+    expect(stopRecording).toHaveBeenCalledTimes(1);
+    expect(saveMeeting).toHaveBeenCalledTimes(1);
+  });
+
   test('does not call native stop when notes cannot flush and retains active truth', async () => {
     activityRecording = {
       session_id: 'active-session', meeting_id: 'meeting-active', status: 'recording', error: null,
