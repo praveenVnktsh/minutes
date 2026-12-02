@@ -125,6 +125,10 @@ interface PersistedFinalizationRecord {
   markedSaved: boolean;
   catalogRefreshed: boolean;
   discarded: boolean;
+  /** The native history was unavailable (errored start or stop): saved from the live transcript. */
+  liveFallback?: boolean;
+  /** For a live-transcript save: whether the recording's audio file exists (null: not checked yet). */
+  audioAvailable?: boolean | null;
 }
 
 interface FinalizationRecord extends PersistedFinalizationRecord {
@@ -280,6 +284,8 @@ function persistedFinalization(state: FinalizationRecord): PersistedFinalization
     markedSaved: state.markedSaved,
     catalogRefreshed: state.catalogRefreshed,
     discarded: state.discarded,
+    liveFallback: state.liveFallback ?? false,
+    audioAvailable: state.audioAvailable ?? null,
   };
 }
 
@@ -307,6 +313,41 @@ function restoreFinalizations(sessions: Map<string, SessionRecord>): Map<string,
 
 function isNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
+}
+
+/**
+ * Whether the native transcript history is gone for good: the native side
+ * publishes a session's history only when its stop succeeds, so for a
+ * recording whose start or stop ended in an error it never appears. Any other
+ * read failure (a healthy stop) is retried, not replaced.
+ */
+async function nativeHistoryUnavailable(sessionId: string, error: unknown): Promise<boolean> {
+  if (!messageOf(error).includes('Transcript history is unavailable')) return false;
+  const snapshot = await meetingActivityService.getSnapshot().catch(() => null);
+  return Boolean(snapshot?.activities.some((activity) => (
+    activity.kind === 'recording' && activity.task_id === sessionId && activity.status === 'failed'
+  )));
+}
+
+/** The live transcript kept during the meeting (the IndexedDB recovery store). */
+async function readLiveTranscripts(recoveryMeetingId: string | null | undefined): Promise<Transcript[]> {
+  if (!recoveryMeetingId) return [];
+  const stored = await indexedDBService.getTranscriptsStrict(recoveryMeetingId);
+  return stored
+    .filter((transcript) => typeof transcript.text === 'string')
+    .sort((left, right) => (left.sequenceId || 0) - (right.sequenceId || 0))
+    .map((transcript, index) => ({
+      id: transcript.id?.toString() ?? `live-${index}`,
+      text: transcript.text,
+      timestamp: transcript.timestamp,
+      sequence_id: transcript.sequenceId || index,
+      chunk_start_time: transcript.chunk_start_time,
+      is_partial: false,
+      confidence: transcript.confidence,
+      audio_start_time: transcript.audio_start_time,
+      audio_end_time: transcript.audio_end_time,
+      duration: transcript.duration,
+    }));
 }
 
 async function readCompletedTranscripts(sessionId: string): Promise<Transcript[]> {
@@ -398,6 +439,8 @@ export function RecordingControllerProvider({
   const finalizeHandlerRef = useRef<(sessionId: string, saveMeeting?: boolean) => Promise<void>>(async () => {});
   const retryActionRef = useRef<(() => Promise<void>) | null>(null);
   const meetingCreationsRef = useRef(new Map<string, Promise<{ meetingId: string; title: string } | null>>());
+  /** Sessions whose finalization failed on this page; the snapshot effect leaves them to their retry. */
+  const failedFinalizationsRef = useRef(new Set<string>());
   const persistStartedSessionRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
   const mountedRef = useRef(true);
 
@@ -797,6 +840,8 @@ export function RecordingControllerProvider({
         markedSaved: session.finalization?.markedSaved ?? false,
         catalogRefreshed: session.finalization?.catalogRefreshed ?? false,
         discarded: session.finalization?.discarded ?? false,
+        liveFallback: session.finalization?.liveFallback ?? false,
+        audioAvailable: session.finalization?.audioAvailable ?? null,
       };
       finalizationsRef.current.set(sessionId, state);
     }
@@ -810,7 +855,11 @@ export function RecordingControllerProvider({
       const currentRecoveryId = sessionStorage.getItem('indexeddb_current_meeting_id');
       const recoveryMeetingId = session.recoveryMeetingId ?? (ownsCurrentSession ? currentRecoveryId : null);
       if (!recoveryMeetingId) {
-        if (ownsCurrentSession) throw new Error('The recovery draft identity is unavailable.');
+        // A live-transcript save whose session never had a draft (its start
+        // failed) has nothing to mark.
+        if (ownsCurrentSession && !finalization.liveFallback) {
+          throw new Error('The recovery draft identity is unavailable.');
+        }
         return;
       }
       // A record that picked up the current session's id by mistake must not
@@ -851,7 +900,23 @@ export function RecordingControllerProvider({
         }
         const deferred = finalization.deferred;
         if (!finalization.transcripts) {
-          finalization.transcripts = deferred ? [] : await readCompletedTranscripts(sessionId);
+          if (deferred) {
+            finalization.transcripts = [];
+          } else if (finalization.liveFallback) {
+            finalization.transcripts = await readLiveTranscripts(session.recoveryMeetingId);
+          } else {
+            try {
+              finalization.transcripts = await readCompletedTranscripts(sessionId);
+            } catch (error) {
+              // An errored start or stop never publishes its history: save the
+              // live transcript instead (the final pass improves it if the
+              // audio exists) rather than failing on every retry.
+              if (!(await nativeHistoryUnavailable(sessionId, error))) throw error;
+              finalization.transcripts = await readLiveTranscripts(session.recoveryMeetingId);
+              finalization.liveFallback = true;
+              checkpointFinalization(session, finalization, sessionsRef.current);
+            }
+          }
         }
         recordingState.setStatus(RecordingStatus.SAVING, 'Saving meeting...');
         const freshTranscripts = finalization.transcripts;
@@ -870,6 +935,14 @@ export function RecordingControllerProvider({
           checkpointFinalization(session, finalization, sessionsRef.current);
         }
         const savedMeetingId = finalization.savedMeetingId;
+        if (finalization.liveFallback && finalization.audioAvailable == null) {
+          const audioPath = await invoke<string | null>('api_get_meeting_audio_path', { meetingId: savedMeetingId });
+          finalization.audioAvailable = Boolean(audioPath);
+          checkpointFinalization(session, finalization, sessionsRef.current);
+        }
+        // Saved from the live transcript with no audio behind it: the live
+        // transcript is final, and there is nothing to re-transcribe.
+        const keepLiveTranscript = Boolean(finalization.liveFallback && !finalization.audioAvailable);
 
         const notesTarget = meetingNotesTarget(savedMeetingId);
         if (!finalization.notesAttached && session.folderPath) {
@@ -916,7 +989,8 @@ export function RecordingControllerProvider({
         if (shouldDiscardShortMeeting({
           resumed: Boolean(session.resumed),
           minimumSeconds,
-          recordingSeconds: session.recordingSeconds,
+          // With no transcript and no audio nothing was recorded that could be kept.
+          recordingSeconds: keepLiveTranscript && freshTranscripts.length === 0 ? 0 : session.recordingSeconds,
           transcriptSeconds,
           hasNotes,
           hasTranscript,
@@ -971,8 +1045,12 @@ export function RecordingControllerProvider({
           return result;
         };
         let finalPassQueued = false;
-        if (!finalization.postProcessingStarted && deferred) {
+        // A live-transcript save with audio is re-transcribed like a deferred
+        // one: the final pass replaces the live transcript.
+        const forceFinalPass = deferred || Boolean(finalization.liveFallback && finalization.audioAvailable);
+        if (!finalization.postProcessingStarted && forceFinalPass) {
           if (!session.folderPath) throw new Error('The recording has no audio folder for deferred transcription.');
+          finalPassQueued = true;
           const started = await startFinalPass(true);
           // A pass waiting for the speech models runs once they download;
           // retranscribing now would only fail for the same missing model.
@@ -987,7 +1065,11 @@ export function RecordingControllerProvider({
           }
           finalization.postProcessingStarted = true;
           checkpointFinalization(session, finalization, sessionsRef.current);
-        } else if (!finalization.postProcessingStarted && finalPassTookOver(await startFinalPass(false))) {
+        } else if (
+          !finalization.postProcessingStarted
+          && !keepLiveTranscript
+          && finalPassTookOver(await startFinalPass(false))
+        ) {
           finalPassQueued = true;
           // Enhanced notes built from the live notes do not wait for the
           // final transcript: finish them now. The final pass does not
@@ -1008,10 +1090,12 @@ export function RecordingControllerProvider({
           window.dispatchEvent(new CustomEvent('meetily:meeting-ready-for-summary', {
             detail: { meetingId: savedMeetingId },
           }));
-          void invoke<{ speaker_count: number }>('run_speaker_diarization', {
-            meetingId: savedMeetingId,
-            numSpeakers: null,
-          }).catch((error) => console.warn('Automatic speaker identification skipped:', error));
+          if (!keepLiveTranscript) {
+            void invoke<{ speaker_count: number }>('run_speaker_diarization', {
+              meetingId: savedMeetingId,
+              numSpeakers: null,
+            }).catch((error) => console.warn('Automatic speaker identification skipped:', error));
+          }
           finalization.postProcessingStarted = true;
           checkpointFinalization(session, finalization, sessionsRef.current);
         }
@@ -1039,9 +1123,20 @@ export function RecordingControllerProvider({
           detail: { meetingId: savedMeetingId, transcribing: deferred || finalPassQueued },
         }));
         finalization.completed = true;
+        failedFinalizationsRef.current.delete(sessionId);
         sessionsRef.current.delete(sessionId);
         persistSessions(sessionsRef.current);
+        if (finalization.liveFallback) {
+          setFeedback({
+            kind: 'warning',
+            title: 'Saved from the live transcript',
+            message: finalization.audioAvailable
+              ? 'The recording ended with an error. The improved transcript replaces it when the final pass finishes.'
+              : 'The recording ended with an error and its audio was not saved, so the live transcript is kept.',
+          });
+        }
       } catch (error) {
+        failedFinalizationsRef.current.add(sessionId);
         recordingState.setStatus(RecordingStatus.ERROR, messageOf(error));
         reportError(
           'persistence',
@@ -1120,7 +1215,10 @@ export function RecordingControllerProvider({
         } else {
           try {
             await finalizeRecording(sessionId, options.saveMeeting ?? true);
-            reportError('capture', 'Recording stopped with an error', error, 'recording');
+            // A live-transcript save has already said what happened, honestly.
+            if (!finalizationsRef.current.get(sessionId)?.liveFallback) {
+              reportError('capture', 'Recording stopped with an error', error, 'recording');
+            }
           } catch {
             // Finalization installs its own persistence-only retry.
           }
@@ -1150,6 +1248,9 @@ export function RecordingControllerProvider({
       ) continue;
       const finalization = finalizationsRef.current.get(activity.task_id);
       if (finalization?.completed || finalization?.promise) continue;
+      // One that failed on this page has its retry (the banner, the next
+      // start); rerunning it on every render would loop on a lasting failure.
+      if (failedFinalizationsRef.current.has(activity.task_id)) continue;
       void runLifecycle(
         'finalize',
         activity.task_id,
