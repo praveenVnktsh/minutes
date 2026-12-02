@@ -143,6 +143,15 @@ function blockId(value: unknown): string | null {
   return typeof id === 'string' ? id : null;
 }
 
+function storedBlockText(value: unknown): string {
+  const content = (value as { content?: unknown } | null)?.content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((item) => (typeof item === 'string' ? item : String((item as { text?: unknown } | null)?.text ?? '')))
+    .join('');
+}
+
 function isEmptyStoredBlock(value: unknown): boolean {
   const stored = value as { content?: unknown; children?: unknown[] } | null;
   if (!stored || (Array.isArray(stored.children) && stored.children.length > 0)) return false;
@@ -216,15 +225,21 @@ class AiWriter {
     this.aiBlocks = { ...(document.aiBlocks ?? {}) };
   }
 
-  /** Removes blocks (the AI's own) from the notes. */
+  /** Removes blocks (the AI's own) from the notes. Lines the user nested
+   * under one (Tab under an AI line) are the user's: they move up into its
+   * place instead of going with it. */
   remove(ids: ReadonlySet<string>) {
-    for (let index = this.blocks.length - 1; index >= 0; index -= 1) {
-      const id = blockId(this.blocks[index]);
-      if (id && ids.has(id)) {
-        this.blocks.splice(index, 1);
+    const prune = (blocks: unknown[]): unknown[] => blocks.flatMap((candidate) => {
+      const id = blockId(candidate);
+      const children = (candidate as { children?: unknown } | null)?.children;
+      const kept = Array.isArray(children) ? prune(children) : children;
+      if (id !== null && ids.has(id)) {
         delete this.aiBlocks[id];
+        return Array.isArray(kept) ? kept : [];
       }
-    }
+      return [kept === children ? candidate : { ...(candidate as object), children: kept }];
+    });
+    this.blocks.splice(0, this.blocks.length, ...prune(this.blocks));
   }
 
   write(topic: string, lines: { entryId: string; text: string; ms: number }[], type: BlockType = 'bulletListItem', wrapUp = false) {
@@ -268,8 +283,33 @@ class AiWriter {
       important: false,
     }));
     const notesById = new Map([...this.document.notes, ...newNotes].map((note) => [note.id, note]));
+    // A line nested under a removed AI line moved up to the top level: it
+    // takes the time of the line it was under.
+    const topLevelOf = new Map<string, string>();
+    const walk = (blocks: unknown, top: string) => {
+      if (!Array.isArray(blocks)) return;
+      for (const candidate of blocks) {
+        const id = blockId(candidate);
+        if (id) topLevelOf.set(id, top);
+        walk((candidate as { children?: unknown } | null)?.children, top);
+      }
+    };
+    for (const candidate of this.document.editorBlocks as unknown[]) {
+      walk((candidate as { children?: unknown } | null)?.children, blockId(candidate) ?? '');
+    }
     const notes = this.blocks
-      .map((candidate) => notesById.get(blockId(candidate) ?? ''))
+      .map((candidate): LiveNote | undefined => {
+        const id = blockId(candidate) ?? '';
+        const known = notesById.get(id);
+        const top = topLevelOf.get(id);
+        if (known || top === undefined) return known;
+        return {
+          id,
+          timestampSeconds: notesById.get(top)?.timestampSeconds ?? 0,
+          text: storedBlockText(candidate),
+          important: false,
+        };
+      })
       .filter((note): note is LiveNote => Boolean(note));
     return {
       ...this.document,
