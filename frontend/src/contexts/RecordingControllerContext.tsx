@@ -50,7 +50,7 @@ import {
 } from '@/services/notePersistenceService';
 import { originalNotesMarkdown } from '@/lib/meetingExport';
 import { discardMeeting } from '@/lib/meetingDeletion';
-import type { LiveNotesDocument } from '@/lib/liveNotes';
+import { notesKeptAtHandoff, type LiveNotesDocument } from '@/lib/liveNotes';
 import type { Transcript } from '@/types';
 
 const ACTIVE_MEETING_KEY = 'active_recording_meeting_id';
@@ -795,7 +795,7 @@ export function RecordingControllerProvider({
               || Date.parse(existingNotes.document.updatedAt) > Date.parse(finalization.attachedNotes.updatedAt)
             )
           ) {
-            notePersistenceService.saveNotes(notesTarget, existingNotes.document);
+            notePersistenceService.saveNotes(notesTarget, notesKeptAtHandoff(existingNotes.document, finalization.attachedNotes));
             await flushNotes({ meetingId: savedMeetingId });
           }
           finalization.notesAttached = true;
