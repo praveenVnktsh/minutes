@@ -70,6 +70,10 @@ let transcriptHistory: Array<Record<string, unknown>> = [];
 let nativeStopCompleted = false;
 const rehydrate = mock(async () => {});
 const setStatus = mock(() => {});
+const recordingStateValue = {
+  setStatus,
+  get recordingDuration() { return recordingDuration; },
+};
 const push = mock(() => {});
 const refetchMeetings = mock(async () => {});
 const setCurrentMeeting = mock(() => {});
@@ -207,7 +211,8 @@ mock.module('../../src/contexts/RecordingStateContext', () => ({
     IDLE: 'idle', STARTING: 'starting', STOPPING: 'stopping',
     PROCESSING_TRANSCRIPTS: 'processing', SAVING: 'saving', ERROR: 'error',
   },
-  useRecordingState: () => ({ setStatus, recordingDuration }),
+  // One stable value, as the real context provides between status changes.
+  useRecordingState: () => recordingStateValue,
 }));
 mock.module('../../src/contexts/TranscriptContext', () => ({
   useTranscripts: () => ({
@@ -955,6 +960,40 @@ describe('RecordingControllerProvider', () => {
     expect(saveMeeting).not.toHaveBeenCalled();
     expect(invoke.mock.calls.some((call) => call[0] === 'attach_live_notes')).toBe(false);
     expect(clearTranscripts).not.toHaveBeenCalled();
+  });
+
+  test('a tray stop that lands while a start holds the lock is finalized once the lock frees', async () => {
+    nativeStopCompleted = true;
+    sessionStorage.setItem('active_recording_sessions', JSON.stringify([{
+      sessionId: 'tray-stopped-session', meetingId: 'tray-meeting', title: 'Tray meeting',
+      folderPath: '/recordings/tray', recordingSeconds: 60, recoveryMeetingId: 'recovery-current',
+    }]));
+    transcriptHistory = [{ id: 'one', text: 'kept', display_time: '00:01', audio_end_time: 1 }];
+    await mount();
+    let start!: Promise<void>;
+    act(() => { start = controller.startRecording({ source: 'app_shell' }); });
+
+    // The tray stop finishes while the start is still running: the snapshot
+    // effect's finalize is refused by the lock.
+    activitySnapshot = {
+      revision: 3,
+      recording: null,
+      activities: [{ task_id: 'tray-stopped-session', meeting_id: 'tray-meeting', kind: 'recording', status: 'ready' }],
+    };
+    await act(async () => {
+      renderer!.update(<RecordingControllerProvider><Probe /></RecordingControllerProvider>);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(saveMeeting).not.toHaveBeenCalled();
+
+    startResult.resolve({ session_id: 'next-session' });
+    await act(async () => {
+      await start;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(saveMeeting).toHaveBeenCalledTimes(1);
+    expect(saveMeeting.mock.calls[0]?.[4]).toBe('tray-meeting');
   });
 
   test('an older meeting finalized after a newer session started still marks its own recovery draft', async () => {

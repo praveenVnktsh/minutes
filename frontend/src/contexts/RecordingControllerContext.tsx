@@ -385,6 +385,7 @@ export function RecordingControllerProvider({
   const [command, setCommand] = useState<RecordingCommand>(null);
   const [feedback, setFeedback] = useState<RecordingFeedbackState | null>(null);
   const [isRecoveryOpen, setIsRecoveryOpen] = useState(false);
+  const [lifecycleRevision, setLifecycleRevision] = useState(0);
   const lifecycleOperationRef = useRef<LifecycleOperation | null>(null);
   const sessionsRef = useRef(readPersistedSessions());
   const finalizationsRef = useRef(restoreFinalizations(sessionsRef.current));
@@ -717,7 +718,11 @@ export function RecordingControllerProvider({
       return Promise.reject(new LifecycleBusyError(`Cannot ${kind} while ${active.kind} is in progress.`));
     }
     const promise = operation().finally(() => {
-      if (lifecycleOperationRef.current?.promise === promise) lifecycleOperationRef.current = null;
+      if (lifecycleOperationRef.current?.promise !== promise) return;
+      lifecycleOperationRef.current = null;
+      // Finalizations refused while this held the lock (a tray stop during a
+      // start, say) are attempted again now that it is free.
+      if (mountedRef.current) setLifecycleRevision((revision) => revision + 1);
     });
     lifecycleOperationRef.current = { kind, sessionId, promise };
     return promise;
@@ -1154,7 +1159,8 @@ export function RecordingControllerProvider({
         () => finalizeRecording(activity.task_id, true),
       ).catch(() => {});
     }
-  }, [finalizeRecording, recording, runLifecycle, snapshot.activities]);
+    // lifecycleRevision: re-run once the lock frees, for finalizations it refused.
+  }, [finalizeRecording, lifecycleRevision, recording, runLifecycle, snapshot.activities]);
 
   const performPause = useCallback(async () => {
     if (!recording || recording.status !== 'recording') return;
