@@ -32,7 +32,7 @@ import {
   speechReadiness,
   type SpeechReadiness,
 } from '@/lib/speechModels';
-import { markDeferredMeetingForAutoSummary } from '@/lib/autoSummary';
+import { clearLegacyDeferredSummaries } from '@/lib/autoSummary';
 import { finalPassNotice, finalPassTookOver, finalPassWaitsForModels } from '@/lib/liveTranscriptionModels';
 import { toast } from 'sonner';
 import { showRecordingNotification } from '@/lib/recordingNotification';
@@ -985,7 +985,6 @@ export function RecordingControllerProvider({
               provider: null,
             });
           }
-          markDeferredMeetingForAutoSummary(savedMeetingId);
           finalization.postProcessingStarted = true;
           checkpointFinalization(session, finalization, sessionsRef.current);
         } else if (!finalization.postProcessingStarted && finalPassTookOver(await startFinalPass(false))) {
@@ -1002,8 +1001,6 @@ export function RecordingControllerProvider({
             window.dispatchEvent(new CustomEvent('meetily:meeting-ready-for-summary', {
               detail: { meetingId: savedMeetingId },
             }));
-          } else {
-            markDeferredMeetingForAutoSummary(savedMeetingId);
           }
           finalization.postProcessingStarted = true;
           checkpointFinalization(session, finalization, sessionsRef.current);
@@ -1371,6 +1368,7 @@ export function RecordingControllerProvider({
   useEffect(() => {
     if (recording || command) return;
     let disposed = false;
+    clearLegacyDeferredSummaries();
     void (async () => {
       await indexedDBService.deleteOldMeetings(7).catch(() => {});
       await indexedDBService.deleteSavedMeetings(24).catch(() => {});

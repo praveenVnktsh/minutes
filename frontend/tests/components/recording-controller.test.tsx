@@ -226,7 +226,7 @@ mock.module('../../src/components/Sidebar/SidebarProvider', () => ({
 mock.module('../../src/lib/debugMode', () => ({ cachedDebugMode: () => false }));
 const showRecordingNotification = mock(async (): Promise<void> => {});
 mock.module('../../src/lib/recordingNotification', () => ({ showRecordingNotification }));
-mock.module('../../src/lib/autoSummary', () => ({ markDeferredMeetingForAutoSummary: () => {} }));
+mock.module('../../src/lib/autoSummary', () => ({ clearLegacyDeferredSummaries: () => {} }));
 mock.module('../../src/services/notePersistenceService', () => ({
   flushNotes,
   meetingNotesTarget: (meetingId: string) => ({ kind: 'meeting', meetingId }),

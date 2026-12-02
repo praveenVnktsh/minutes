@@ -17,11 +17,10 @@ import { meetingActivityStore } from '@/contexts/MeetingActivityContext';
 const PENDING_DEFERRED_SUMMARIES_KEY = 'meetily:pending-deferred-auto-summaries';
 
 /**
- * Called when a meeting's summary waits for its final transcript. Nothing
- * needs recording here any more: it only clears the list older versions
- * left behind, and never throws (it runs while a recording is finalized).
+ * Clears the list older versions left behind. Called once at startup; never
+ * throws.
  */
-export function markDeferredMeetingForAutoSummary(_meetingId: string) {
+export function clearLegacyDeferredSummaries() {
   try {
     localStorage.removeItem(PENDING_DEFERRED_SUMMARIES_KEY);
   } catch {
