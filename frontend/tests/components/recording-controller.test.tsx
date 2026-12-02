@@ -957,6 +957,36 @@ describe('RecordingControllerProvider', () => {
     expect(clearTranscripts).not.toHaveBeenCalled();
   });
 
+  test('an older meeting finalized after a newer session started still marks its own recovery draft', async () => {
+    // Stopped from the tray, then a new recording started before the old one
+    // was finalized: the old one finalizes later, while the new one is latest.
+    nativeStopCompleted = true;
+    sessionStorage.setItem('active_recording_sessions', JSON.stringify([
+      {
+        sessionId: 'old-session', meetingId: 'old-meeting', title: 'Old meeting',
+        folderPath: '/recordings/old', recordingSeconds: 60, recoveryMeetingId: 'recovery-old',
+      },
+      {
+        sessionId: 'new-session', meetingId: 'new-meeting', title: 'New meeting',
+        folderPath: '/recordings/new', recordingSeconds: 5, recoveryMeetingId: 'recovery-current',
+      },
+    ]));
+    activitySnapshot = {
+      revision: 5,
+      recording: null,
+      activities: [{ task_id: 'old-session', meeting_id: 'old-meeting', kind: 'recording', status: 'ready' }],
+    };
+    transcriptHistory = [{ id: 'old', text: 'old content', display_time: '00:20', audio_end_time: 20 }];
+    await mount();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    expect(saveMeeting).toHaveBeenCalledTimes(1);
+    // Unmarked, recovery would offer the saved meeting again after a restart.
+    expect(markRecoveryMeetingSaved).toHaveBeenCalledWith('recovery-old');
+    expect(markRecoveryMeetingSaved).not.toHaveBeenCalledWith('recovery-current');
+    expect(storage.get('session:indexeddb_current_meeting_id')).toBe('recovery-current');
+  });
+
   test('retains the created meeting identity across a bind failure and remount', async () => {
     bindActiveRecordingMeeting.mockImplementationOnce(async () => { throw new Error('bind failed'); });
     await mount();

@@ -796,6 +796,27 @@ export function RecordingControllerProvider({
       finalizationsRef.current.set(sessionId, state);
     }
     const finalization = state;
+    // Marks this session's recovery draft saved, so recovery never offers the
+    // meeting again. A session finalized after a newer one started (stopped
+    // from the tray, say) still marks its own draft; only the sessionStorage
+    // fallback, which belongs to the current session, needs ownership.
+    const markRecoveryDraftSaved = async (ownsCurrentSession: boolean): Promise<void> => {
+      if (finalization.markedSaved) return;
+      const currentRecoveryId = sessionStorage.getItem('indexeddb_current_meeting_id');
+      const recoveryMeetingId = session.recoveryMeetingId ?? (ownsCurrentSession ? currentRecoveryId : null);
+      if (!recoveryMeetingId) {
+        if (ownsCurrentSession) throw new Error('The recovery draft identity is unavailable.');
+        return;
+      }
+      // A record that picked up the current session's id by mistake must not
+      // mark the live recording's draft.
+      if (!ownsCurrentSession && recoveryMeetingId === currentRecoveryId) return;
+      session.recoveryMeetingId = recoveryMeetingId;
+      checkpointFinalization(session, finalization, sessionsRef.current);
+      await indexedDBService.markMeetingSavedStrict(recoveryMeetingId);
+      finalization.markedSaved = true;
+      checkpointFinalization(session, finalization, sessionsRef.current);
+    };
     const promise = (async () => {
       setCommand('finalize');
       recordingState.setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Finishing transcription...');
@@ -901,16 +922,7 @@ export function RecordingControllerProvider({
             checkpointFinalization(session, finalization, sessionsRef.current);
           }
           const ownsCurrentSession = latestSessionIdRef.current === sessionId;
-          if (ownsCurrentSession && !finalization.markedSaved) {
-            const recoveryMeetingId = session.recoveryMeetingId
-              ?? sessionStorage.getItem('indexeddb_current_meeting_id');
-            if (!recoveryMeetingId) throw new Error('The recovery draft identity is unavailable.');
-            session.recoveryMeetingId = recoveryMeetingId;
-            checkpointFinalization(session, finalization, sessionsRef.current);
-            await indexedDBService.markMeetingSavedStrict(recoveryMeetingId);
-            finalization.markedSaved = true;
-            checkpointFinalization(session, finalization, sessionsRef.current);
-          }
+          await markRecoveryDraftSaved(ownsCurrentSession);
           if (ownsCurrentSession) {
             localStorage.removeItem(LIVE_NOTES_FALLBACK_KEY);
             localStorage.removeItem(LIVE_NOTES_FALLBACK_FOLDER_KEY);
@@ -1003,16 +1015,7 @@ export function RecordingControllerProvider({
         }
 
         const ownsCurrentSession = latestSessionIdRef.current === sessionId;
-        if (ownsCurrentSession && !finalization.markedSaved) {
-          const recoveryMeetingId = session.recoveryMeetingId
-            ?? sessionStorage.getItem('indexeddb_current_meeting_id');
-          if (!recoveryMeetingId) throw new Error('The recovery draft identity is unavailable.');
-          session.recoveryMeetingId = recoveryMeetingId;
-          checkpointFinalization(session, finalization, sessionsRef.current);
-          await indexedDBService.markMeetingSavedStrict(recoveryMeetingId);
-          finalization.markedSaved = true;
-          checkpointFinalization(session, finalization, sessionsRef.current);
-        }
+        await markRecoveryDraftSaved(ownsCurrentSession);
         if (ownsCurrentSession) {
           localStorage.removeItem(LIVE_NOTES_FALLBACK_KEY);
           localStorage.removeItem(LIVE_NOTES_FALLBACK_FOLDER_KEY);
