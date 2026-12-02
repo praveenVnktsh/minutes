@@ -349,6 +349,24 @@ pub async fn enqueue_transcription_complete<R: Runtime>(
     Ok(result.rows_affected() == 1)
 }
 
+/// Records a delivery and drops its payload. The row stays, so the meeting is
+/// never sent twice (`UNIQUE(event_type, meeting_id)`), but nothing reads the
+/// payload once it is delivered, and it is a whole copy of the transcript.
+async fn mark_delivered(
+    pool: &SqlitePool,
+    event_id: &str,
+    delivered_at: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE webhook_deliveries SET delivered_at = ?, last_error = NULL, payload = '' WHERE event_id = ?",
+    )
+    .bind(delivered_at)
+    .bind(event_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 async fn deliver_pending<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let config = load_config(app)?;
     if !config.enabled || validate_config(&config).is_err() {
@@ -372,14 +390,9 @@ async fn deliver_pending<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     for delivery in deliveries {
         match post_payload(&config, &delivery.event_id, EVENT_TYPE, &delivery.payload).await {
             Ok(()) => {
-                sqlx::query(
-                    "UPDATE webhook_deliveries SET delivered_at = ?, last_error = NULL WHERE event_id = ?",
-                )
-                .bind(Utc::now().to_rfc3339())
-                .bind(&delivery.event_id)
-                .execute(pool)
-                .await
-                .map_err(|error| format!("Failed to mark webhook delivered: {error}"))?;
+                mark_delivered(pool, &delivery.event_id, &Utc::now().to_rfc3339())
+                    .await
+                    .map_err(|error| format!("Failed to mark webhook delivered: {error}"))?;
                 log::info!("Delivered transcription webhook {}", delivery.event_id);
             }
             Err(error) => {
@@ -440,6 +453,57 @@ mod tests {
         assert!(validate_config(&config("https://hooks.example.com/meetily")).is_ok());
         assert!(validate_config(&config("http://localhost:8787/webhook")).is_ok());
         assert!(validate_config(&config("http://hooks.example.com/meetily")).is_err());
+    }
+
+    // Every delivered row used to keep a whole copy of its meeting's
+    // transcript for good: on the maintainer's Mac 20 delivered rows held
+    // 145 KB, about half the size of all transcripts.
+    #[tokio::test]
+    async fn a_delivered_webhook_keeps_its_row_but_not_its_payload() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let meeting = crate::database::repositories::meeting::MeetingsRepository::create_meeting(
+            &pool, "Sync", None, false,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO webhook_deliveries (event_id, event_type, meeting_id, payload, next_attempt_at, created_at)
+             VALUES ('evt_1', ?, ?, '{\"transcript\":\"a long transcript\"}', 'now', 'now')",
+        )
+        .bind(EVENT_TYPE)
+        .bind(&meeting)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        mark_delivered(&pool, "evt_1", "2026-12-01T00:00:00Z")
+            .await
+            .unwrap();
+
+        let (payload, delivered_at): (String, Option<String>) = sqlx::query_as(
+            "SELECT payload, delivered_at FROM webhook_deliveries WHERE event_id = 'evt_1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(payload, "");
+        assert_eq!(delivered_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        // The row still stops the meeting from being sent again.
+        let again = sqlx::query(
+            "INSERT OR IGNORE INTO webhook_deliveries (event_id, event_type, meeting_id, payload, next_attempt_at, created_at)
+             VALUES ('evt_2', ?, ?, '{}', 'now', 'now')",
+        )
+        .bind(EVENT_TYPE)
+        .bind(&meeting)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(again.rows_affected(), 0);
     }
 
     async fn pool_with_transcripts(

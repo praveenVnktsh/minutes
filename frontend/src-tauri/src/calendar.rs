@@ -432,9 +432,93 @@ fn event_attendees(event: &Event) -> Vec<CalendarAttendee> {
     out
 }
 
-/// Parse an ICS document and expand it into concrete occurrences within
-/// `[window_start, window_end]`, applying recurrence overrides and
-/// cancellations.
+/// An occurrence's start in UTC. All-day occurrences are anchored at UTC
+/// midnight of their date, as single all-day events and `RECURRENCE-ID`s
+/// are, whatever zone the series was expanded in.
+fn occurrence_utc(occurrence: &DateTime<rrule::Tz>, all_day: bool) -> DateTime<Utc> {
+    if all_day {
+        Utc.from_utc_datetime(&occurrence.date_naive().and_time(chrono::NaiveTime::MIN))
+    } else {
+        occurrence.with_timezone(&Utc)
+    }
+}
+
+/// A recurring event, kept to place overrides whose original occurrence lies
+/// outside the window.
+struct Series {
+    recurrences: rrule::RRuleSet,
+    template: CalendarEventOut,
+    base_duration: Option<Duration>,
+    excluded: HashSet<chrono::NaiveDate>,
+}
+
+/// The dates an all-day series' `EXDATE;VALUE=DATE` lines remove. The rrule
+/// crate reads those dates at midnight in the Mac's zone, but a feed with an
+/// `X-WR-TIMEZONE` (Google's) expands the series at midnight in that zone, so
+/// the instants never met and a deleted all-day occurrence stayed listed.
+fn excluded_dates(event: &Event) -> HashSet<chrono::NaiveDate> {
+    event
+        .multi_properties()
+        .get("EXDATE")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|property| property.value().split(','))
+        .filter_map(|value| chrono::NaiveDate::parse_from_str(value.trim(), "%Y%m%d").ok())
+        .collect()
+}
+
+/// Whether the series has an occurrence starting at `original` (as
+/// [`occurrence_utc`] reports it).
+fn is_occurrence(recurrences: &rrule::RRuleSet, original: DateTime<Utc>, all_day: bool) -> bool {
+    let timezone = recurrences.get_dt_start().timezone();
+    let (from, to) = if all_day {
+        (
+            timezone.from_utc_datetime(&(original - Duration::days(1)).naive_utc()),
+            timezone.from_utc_datetime(&(original + Duration::days(2)).naive_utc()),
+        )
+    } else {
+        let at = timezone.from_utc_datetime(&original.naive_utc());
+        (at, at)
+    };
+    recurrences
+        .clone()
+        .after(from)
+        .before(to)
+        .all(4)
+        .dates
+        .iter()
+        .any(|occurrence| occurrence_utc(occurrence, all_day) == original)
+}
+
+/// One occurrence of a series as its `RECURRENCE-ID` override reshapes it.
+fn apply_override(
+    template: &CalendarEventOut,
+    entry: &Override,
+    occurrence_start: DateTime<Utc>,
+    base_duration: Option<Duration>,
+) -> CalendarEventOut {
+    let start = entry.start.unwrap_or(occurrence_start);
+    let duration = entry.duration.or(base_duration);
+    CalendarEventOut {
+        title: entry
+            .title
+            .clone()
+            .unwrap_or_else(|| template.title.clone()),
+        start,
+        end: duration.map(|value| start + value),
+        attendees: if entry.attendees.is_empty() {
+            template.attendees.clone()
+        } else {
+            entry.attendees.clone()
+        },
+        ..template.clone()
+    }
+}
+
+/// Parse an ICS document and expand it into the concrete occurrences that
+/// overlap `[window_start, window_end]`, applying recurrence overrides and
+/// cancellations. An overridden occurrence is placed at its new time.
 pub fn expand_ics(
     body: &str,
     window_start: DateTime<Utc>,
@@ -474,6 +558,12 @@ pub fn expand_ics(
     }
 
     let mut output: Vec<CalendarEventOut> = Vec::new();
+    // An occurrence belongs to the window when any part of it falls inside.
+    let overlaps = |start: DateTime<Utc>, end: Option<DateTime<Utc>>| {
+        start <= window_end && end.unwrap_or(start) >= window_start
+    };
+    let mut consumed: HashSet<(String, i64)> = HashSet::new();
+    let mut series: HashMap<String, Series> = HashMap::new();
 
     for index in base_indices {
         let calendar_event = &raw[index];
@@ -496,52 +586,63 @@ pub fn expand_ics(
                 }
             };
 
+            // Widen the search so occurrences that started before the window
+            // but are still running, and all-day ones (expanded in the Mac's
+            // zone but anchored at UTC midnight), are not missed; the exact
+            // window is applied to each occurrence below.
+            let pad = base_duration.unwrap_or_else(Duration::zero) + Duration::days(1);
             let timezone = recurrences.get_dt_start().timezone();
-            let after = timezone.from_utc_datetime(&window_start.naive_utc());
-            let before = timezone.from_utc_datetime(&window_end.naive_utc());
+            let after = timezone.from_utc_datetime(&(window_start - pad).naive_utc());
+            let before = timezone.from_utc_datetime(&(window_end + Duration::days(1)).naive_utc());
             let result = recurrences
+                .clone()
                 .after(after)
                 .before(before)
                 .all(MAX_OCCURRENCES_PER_SERIES);
 
+            let template = CalendarEventOut {
+                uid: uid.clone(),
+                title: base_title.clone(),
+                start: base_start.unwrap_or(window_start),
+                end: None,
+                location: location.clone(),
+                all_day,
+                attendees: attendees.clone(),
+            };
+            let excluded = excluded_dates(event);
             for occurrence in result.dates {
-                let occurrence_start = occurrence.with_timezone(&Utc);
+                let occurrence_start = occurrence_utc(&occurrence, all_day);
+                if all_day && excluded.contains(&occurrence_start.date_naive()) {
+                    continue;
+                }
                 let key = (uid.clone(), occurrence_start.timestamp());
-
-                if let Some(override_entry) = overrides.get(&key) {
-                    if override_entry.cancelled {
-                        continue;
+                let instance = match overrides.get(&key) {
+                    Some(entry) => {
+                        consumed.insert(key);
+                        if entry.cancelled {
+                            continue;
+                        }
+                        apply_override(&template, entry, occurrence_start, base_duration)
                     }
-                    let start = override_entry.start.unwrap_or(occurrence_start);
-                    let duration = override_entry.duration.or(base_duration);
-                    output.push(CalendarEventOut {
-                        uid: uid.clone(),
-                        title: override_entry
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| base_title.clone()),
-                        start,
-                        end: duration.map(|value| start + value),
-                        location: location.clone(),
-                        all_day,
-                        attendees: if override_entry.attendees.is_empty() {
-                            attendees.clone()
-                        } else {
-                            override_entry.attendees.clone()
-                        },
-                    });
-                } else {
-                    output.push(CalendarEventOut {
-                        uid: uid.clone(),
-                        title: base_title.clone(),
+                    None => CalendarEventOut {
                         start: occurrence_start,
                         end: base_duration.map(|value| occurrence_start + value),
-                        location: location.clone(),
-                        all_day,
-                        attendees: attendees.clone(),
-                    });
+                        ..template.clone()
+                    },
+                };
+                if overlaps(instance.start, instance.end) {
+                    output.push(instance);
                 }
             }
+            series.insert(
+                uid,
+                Series {
+                    recurrences,
+                    template,
+                    base_duration,
+                    excluded,
+                },
+            );
         } else if let Some(start) = base_start {
             if overrides
                 .get(&(uid.clone(), start.timestamp()))
@@ -549,15 +650,41 @@ pub fn expand_ics(
             {
                 continue;
             }
+            let end = base_duration.map(|value| start + value);
+            if !overlaps(start, end) {
+                continue;
+            }
             output.push(CalendarEventOut {
                 uid: uid.clone(),
                 title: base_title.clone(),
                 start,
-                end: base_duration.map(|value| start + value),
+                end,
                 location: location.clone(),
                 all_day,
                 attendees,
             });
+        }
+    }
+
+    // An occurrence scheduled far outside the window can be moved into it.
+    for ((uid, original), entry) in &overrides {
+        if entry.cancelled || consumed.contains(&(uid.clone(), *original)) {
+            continue;
+        }
+        let Some(found) = series.get(uid) else {
+            continue;
+        };
+        let Some(original) = DateTime::<Utc>::from_timestamp(*original, 0) else {
+            continue;
+        };
+        let instance = apply_override(&found.template, entry, original, found.base_duration);
+        // Checked last: it walks the series from its start.
+        let all_day = found.template.all_day;
+        if overlaps(instance.start, instance.end)
+            && !(all_day && found.excluded.contains(&original.date_naive()))
+            && is_occurrence(&found.recurrences, original, found.template.all_day)
+        {
+            output.push(instance);
         }
     }
 
@@ -848,6 +975,10 @@ pub fn linking_inputs<R: Runtime>(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[path = "calendar_proptests.rs"]
+mod proptests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1118,6 +1249,101 @@ END:VCALENDAR\r\n";
         assert!(validate_config(&config).is_ok());
         config.my_email = String::new();
         assert!(validate_config(&config).is_ok());
+    }
+
+    fn feed(events: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Minutes Test//EN\r\n{events}END:VCALENDAR\r\n")
+    }
+
+    // Found by `proptests::expansion_matches_the_model`: a one-off event long
+    // before the window was returned anyway, so the 25 events the settings
+    // page previews were the oldest in the feed, not the upcoming ones.
+    #[test]
+    fn single_events_outside_the_window_are_left_out() {
+        let body = feed(
+            "BEGIN:VEVENT\r\nUID:old\r\nDTSTAMP:20260101T000000Z\r\n\
+             DTSTART:20260220T080000Z\r\nDTEND:20260220T083000Z\r\nSUMMARY:Old\r\nEND:VEVENT\r\n",
+        );
+        let from = Utc.with_ymd_and_hms(2026, 2, 20, 9, 0, 0).unwrap();
+        assert!(expand_ics(&body, from, from + Duration::hours(1))
+            .unwrap()
+            .is_empty());
+    }
+
+    // Found by the property test: an occurrence moved into the window from a
+    // date outside it was missing, and one moved out of it was still listed.
+    #[test]
+    fn occurrences_moved_across_the_window_edge_follow_their_new_time() {
+        let body = feed(
+            "BEGIN:VEVENT\r\nUID:s\r\nDTSTAMP:20260101T000000Z\r\n\
+             DTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z\r\nSUMMARY:Sync\r\n\
+             RRULE:FREQ=DAILY;COUNT=10\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:s\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID:20260308T100000Z\r\n\
+             DTSTART:20260303T150000Z\r\nDTEND:20260303T160000Z\r\nSUMMARY:Sync moved in\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:s\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID:20260303T100000Z\r\n\
+             DTSTART:20260309T100000Z\r\nDTEND:20260309T110000Z\r\nSUMMARY:Sync moved out\r\nEND:VEVENT\r\n",
+        );
+        let events = expand_ics(&body, at(2026, 3, 3), at(2026, 3, 4)).unwrap();
+        let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, vec!["Sync moved in"]);
+    }
+
+    // Found by the property test: a recurring meeting that started before the
+    // window and was still running was left out (one-off events were not),
+    // so a recording started late in a long series meeting got no attendees.
+    #[test]
+    fn a_running_occurrence_that_started_before_the_window_is_kept() {
+        let body = feed(
+            "BEGIN:VEVENT\r\nUID:w\r\nDTSTAMP:20260101T000000Z\r\n\
+             DTSTART:20260301T090000Z\r\nDTEND:20260301T120000Z\r\nSUMMARY:Workshop\r\n\
+             RRULE:FREQ=DAILY;COUNT=5\r\nEND:VEVENT\r\n",
+        );
+        let from = Utc.with_ymd_and_hms(2026, 3, 2, 10, 0, 0).unwrap();
+        let events = expand_ics(&body, from, from + Duration::hours(1)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].start,
+            Utc.with_ymd_and_hms(2026, 3, 2, 9, 0, 0).unwrap()
+        );
+    }
+
+    // Found by the property test (on a Mac set to a zone other than UTC): an
+    // all-day series was expanded at local midnight while its RECURRENCE-IDs
+    // and one-off all-day events sit at UTC midnight, so a cancelled all-day
+    // occurrence was still listed and all-day starts disagreed. Passes
+    // trivially on a machine set to UTC.
+    #[test]
+    fn all_day_series_use_the_same_anchor_as_their_overrides() {
+        let body = feed(
+            "BEGIN:VEVENT\r\nUID:h\r\nDTSTAMP:20260101T000000Z\r\n\
+             DTSTART;VALUE=DATE:20260302\r\nDTEND;VALUE=DATE:20260303\r\nSUMMARY:Focus day\r\n\
+             RRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:h\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID;VALUE=DATE:20260303\r\n\
+             DTSTART;VALUE=DATE:20260303\r\nDTEND;VALUE=DATE:20260304\r\nSUMMARY:Focus day\r\n\
+             STATUS:CANCELLED\r\nEND:VEVENT\r\n",
+        );
+        let events = expand_ics(&body, at(2026, 3, 1), at(2026, 3, 6)).unwrap();
+        let starts: Vec<DateTime<Utc>> = events.iter().map(|e| e.start).collect();
+        assert_eq!(starts, vec![at(2026, 3, 2), at(2026, 3, 4)]);
+    }
+
+    // Found by the property test: Google feeds carry X-WR-TIMEZONE, which
+    // anchors an all-day series at midnight in that zone, while the rrule
+    // crate reads EXDATE;VALUE=DATE at midnight in the Mac's zone. Unless the
+    // two zones agreed, a deleted all-day occurrence stayed listed.
+    #[test]
+    fn all_day_exdates_apply_whatever_the_calendar_zone() {
+        for zone in ["Europe/Berlin", "Asia/Kolkata", "America/New_York", "UTC"] {
+            let body = format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Minutes Test//EN\r\nX-WR-TIMEZONE:{zone}\r\n\
+                 BEGIN:VEVENT\r\nUID:h\r\nDTSTAMP:20260101T000000Z\r\n\
+                 DTSTART;VALUE=DATE:20260302\r\nDTEND;VALUE=DATE:20260303\r\nSUMMARY:Focus day\r\n\
+                 RRULE:FREQ=DAILY;COUNT=3\r\nEXDATE;VALUE=DATE:20260303\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            let events = expand_ics(&body, at(2026, 3, 1), at(2026, 3, 6)).unwrap();
+            let starts: Vec<DateTime<Utc>> = events.iter().map(|e| e.start).collect();
+            assert_eq!(starts, vec![at(2026, 3, 2), at(2026, 3, 4)], "{zone}");
+        }
     }
 
     #[test]

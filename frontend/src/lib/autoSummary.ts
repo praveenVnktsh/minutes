@@ -12,32 +12,21 @@ import {
 } from '@/services/notePersistenceService';
 import { meetingActivityStore } from '@/contexts/MeetingActivityContext';
 
+/** A list of meeting ids this used to keep in localStorage. Its only reader
+ * was removed in #40, so the list only grew. */
 const PENDING_DEFERRED_SUMMARIES_KEY = 'meetily:pending-deferred-auto-summaries';
 
-function readPendingMeetingIds(): Set<string> {
+/**
+ * Called when a meeting's summary waits for its final transcript. Nothing
+ * needs recording here any more: it only clears the list older versions
+ * left behind, and never throws (it runs while a recording is finalized).
+ */
+export function markDeferredMeetingForAutoSummary(_meetingId: string) {
   try {
-    const stored = JSON.parse(localStorage.getItem(PENDING_DEFERRED_SUMMARIES_KEY) || '[]');
-    return new Set(Array.isArray(stored) ? stored.filter((id): id is string => typeof id === 'string') : []);
+    localStorage.removeItem(PENDING_DEFERRED_SUMMARIES_KEY);
   } catch {
-    return new Set();
+    // Storage unavailable: there is nothing to clear.
   }
-}
-
-function writePendingMeetingIds(ids: Set<string>) {
-  localStorage.setItem(PENDING_DEFERRED_SUMMARIES_KEY, JSON.stringify([...ids]));
-}
-
-export function markDeferredMeetingForAutoSummary(meetingId: string) {
-  const ids = readPendingMeetingIds();
-  ids.add(meetingId);
-  writePendingMeetingIds(ids);
-}
-
-export function consumeDeferredMeetingForAutoSummary(meetingId: string): boolean {
-  const ids = readPendingMeetingIds();
-  if (!ids.delete(meetingId)) return false;
-  writePendingMeetingIds(ids);
-  return true;
 }
 
 const claimedAutoSummaryJobs = new Set<string>();

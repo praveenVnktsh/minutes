@@ -300,6 +300,40 @@ describe('regenerating AI notes', () => {
   test('empty AI notes leave the document alone', () => {
     expect(replaceAiNotes(meetingDocument(), '  \n')).toBeNull();
   });
+
+  // Found by aiNotes.property.test.ts: a line the user nested under an AI
+  // line (Enter, then Tab) went with it when the AI notes were regenerated.
+  test("a line the user nested under an AI line survives, moved up into its place", () => {
+    const document = meetingDocument();
+    const blocks = document.editorBlocks as { id: string; children: unknown[] }[];
+    blocks[2].children = [{ id: 'sub', type: 'bulletListItem', props: {}, content: content('Need QA sign-off'), children: [] }];
+    const replaced = replaceAiNotes(document, '- New line', ids())!;
+    const ids_ = (replaced.editorBlocks as { id: string }[]).map((block) => block.id);
+    expect(ids_.slice(0, 2)).toEqual(['mine', 'sub']);
+    expect(blockTexts(replaced)).toContain('Need QA sign-off');
+    expect(replaced.notes.find((note) => note.id === 'sub')).toEqual({
+      id: 'sub',
+      timestampSeconds: 5,
+      text: 'Need QA sign-off',
+      important: false,
+    });
+  });
+});
+
+describe('applyTidyWrapUp keeps nested user lines', () => {
+  // Found by aiNotes.property.test.ts: the tidy pass replacing the live
+  // wrap-up deleted a line the user had nested under one of its lines.
+  test('a sub-bullet under a wrap-up line is kept', () => {
+    const decision = entry('e2', 60_000, 'decision', 'Launch on Nov 12', 'Launch');
+    const completed = completeAiNotes(meetingDocument(), [entry('e1', 5_000, 'point', 'Free tier held back', 'Pricing'), decision], ids())!;
+    const ai = completed.aiBlocks!;
+    const wrapUpLine = (completed.editorBlocks as { id: string; children: unknown[] }[])
+      .find((block) => ai[block.id]?.wrapUp && ai[block.id].entryId === 'e2')!;
+    wrapUpLine.children = [{ id: 'sub', type: 'bulletListItem', props: {}, content: content('Tell sales'), children: [] }];
+    const upgraded = applyTidyWrapUp(completed, { summary: 'Done.', decisions: ['Ship'], action_items: [], open_questions: [] }, ids())!;
+    expect(blockTexts(upgraded)).toContain('Tell sales');
+    expect(blockTexts(upgraded)).not.toContain('Launch on Nov 12');
+  });
 });
 
 describe('retired setting', () => {

@@ -299,6 +299,85 @@ mod tests {
         assert!(match_event(&[], at(15, 0), "").is_none());
     }
 
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngSeed};
+
+        fn events() -> impl Strategy<Value = Vec<CalendarEventOut>> {
+            proptest::collection::vec(
+                (
+                    proptest::sample::select(vec!["Standup", "Planning", "standup "]),
+                    0i64..(6 * 60),
+                    proptest::option::of(proptest::sample::select(vec![-10i64, 0, 15, 30, 90])),
+                    proptest::bool::weighted(0.2),
+                ),
+                0..6,
+            )
+            .prop_map(|specs| {
+                specs
+                    .into_iter()
+                    .map(|(title, offset, length, all_day)| {
+                        let start = at(8, 0) + Duration::minutes(offset);
+                        let mut e = event(title, start, 0);
+                        e.end = length.map(|m| start + Duration::minutes(m));
+                        e.all_day = all_day;
+                        e
+                    })
+                    .collect()
+            })
+        }
+
+        fn window_holds(event: &CalendarEventOut, now: DateTime<Utc>) -> bool {
+            let end = event
+                .end
+                .unwrap_or(event.start + Duration::minutes(ASSUMED_LENGTH_MINUTES));
+            event.start - Duration::minutes(EARLY_START_MINUTES) <= now && now <= end
+        }
+
+        proptest! {
+            #![proptest_config(Config {
+                cases: 512,
+                rng_seed: RngSeed::Fixed(0x11_4c),
+                failure_persistence: None,
+                ..Config::default()
+            })]
+
+            #[test]
+            fn match_event_only_matches_overlapping_events_deterministically(
+                events in events(),
+                minute in 0i64..(7 * 60),
+                title in proptest::sample::select(vec!["", "Standup", "Meeting 26_11_26"]),
+            ) {
+                let now = at(8, 0) + Duration::minutes(minute);
+                let found = match_event(&events, now, title);
+                let again = match_event(&events, now, title);
+                prop_assert_eq!(
+                    found.map(|e| e as *const CalendarEventOut),
+                    again.map(|e| e as *const CalendarEventOut)
+                );
+                let candidates: Vec<&CalendarEventOut> =
+                    events.iter().filter(|e| !e.all_day && window_holds(e, now)).collect();
+                match found {
+                    None => prop_assert!(candidates.is_empty()),
+                    Some(event) => {
+                        prop_assert!(!event.all_day);
+                        prop_assert!(window_holds(event, now));
+                        let titled: Vec<&&CalendarEventOut> =
+                            candidates.iter().filter(|e| same_title(&e.title, title)).collect();
+                        let pool: Vec<&CalendarEventOut> = if titled.is_empty() {
+                            candidates.clone()
+                        } else {
+                            titled.into_iter().copied().collect()
+                        };
+                        prop_assert!(pool.iter().any(|e| std::ptr::eq(*e, event)));
+                        prop_assert!(pool.iter().all(|e| e.start <= event.start));
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn links_the_invites_guests_as_attendees() {
         let pool = pool().await;

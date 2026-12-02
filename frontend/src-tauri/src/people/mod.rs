@@ -692,3 +692,6 @@ pub fn resolve_name<'a>(context: &'a MeetingContext, short: &str) -> Option<&'a 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod proptests;
