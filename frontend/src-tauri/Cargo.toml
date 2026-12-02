@@ -105,6 +105,8 @@ rayon = "1.10"
 rubato = "0.15.0"
 ringbuf = "0.4.8"
 tempfile = "3.3.0"
+proptest = { version = "1.5", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
 
 ffmpeg-sidecar = { git = "https://github.com/nathanbabcock/ffmpeg-sidecar", branch = "main" }
 

@@ -610,6 +610,153 @@ mod tests {
         assert!(d.check_and_record("reversed", 4.0, 6.0).is_duplicate());
     }
 
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngSeed};
+
+        fn config() -> Config {
+            Config {
+                cases: 512,
+                rng_seed: RngSeed::Fixed(0xded0_9),
+                failure_persistence: None,
+                ..Config::default()
+            }
+        }
+
+        const TEXTS: [&str; 7] = [
+            "Okay, let's start.",
+            "okay, let's   start",
+            "OKAY, LET'S START!",
+            "let's go",
+            "Let's go.",
+            "...",
+            "",
+        ];
+
+        #[derive(Debug, Clone)]
+        enum Step {
+            /// Fresh speech: advance the timeline, then a segment near it.
+            Speech {
+                advance: f64,
+                jitter: f64,
+                length: f64,
+                text: usize,
+            },
+            /// The other source's copy of an earlier segment, slightly shifted.
+            Echo {
+                back: usize,
+                shift: f64,
+                text: usize,
+            },
+        }
+
+        fn step() -> impl Strategy<Value = Step> {
+            prop_oneof![
+                3 => (0.0f64..5.0, -3.0f64..3.0, 0.05f64..20.0, 0..TEXTS.len()).prop_map(
+                    |(advance, jitter, length, text)| Step::Speech { advance, jitter, length, text }
+                ),
+                2 => (0usize..8, -0.3f64..0.3, 0..TEXTS.len())
+                    .prop_map(|(back, shift, text)| Step::Echo { back, shift, text }),
+            ]
+        }
+
+        /// The documented rule, written out independently of the module.
+        fn same_speech(a: (f64, f64), b: (f64, f64)) -> bool {
+            let overlap = a.1.min(b.1) - a.0.max(b.0);
+            overlap > 0.001 && overlap / (a.1 - a.0).min(b.1 - b.0) >= 0.5
+        }
+
+        fn normalized(text: &str) -> String {
+            text.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+                .trim_matches(|c: char| c.is_ascii_punctuation())
+                .to_string()
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+
+            /// With segments up to 20s long and sources out of order by a few
+            /// seconds (what the streaming worker produces), the bounded
+            /// history decides exactly as an unbounded one would: no words are
+            /// dropped unless they repeat an emitted window, and every such
+            /// repeat is dropped.
+            #[test]
+            fn bounded_history_matches_the_unbounded_rule(
+                steps in proptest::collection::vec(step(), 1..60),
+            ) {
+                let mut deduper = TranscriptDeduper::new();
+                let mut emitted: Vec<(String, f64, f64)> = Vec::new();
+                let mut seen: Vec<(f64, f64)> = Vec::new();
+                let mut cursor = 0.0;
+                for step in steps {
+                    let (text, start, end) = match step {
+                        Step::Speech { advance, jitter, length, text } => {
+                            cursor += advance;
+                            let start = (cursor + jitter).max(0.0);
+                            (TEXTS[text], start, start + length)
+                        }
+                        Step::Echo { back, shift, text } => {
+                            let Some(&(start, end)) = seen.iter().rev().nth(back) else {
+                                continue;
+                            };
+                            (TEXTS[text], (start + shift).max(0.0), end + shift)
+                        }
+                    };
+                    // The horizon covers a window of up to 20s arriving up to
+                    // 10s behind the newest end seen; anything later is
+                    // outside the documented contract.
+                    let head = seen.iter().map(|w| w.1).fold(f64::MIN, f64::max);
+                    if end < head - 10.0 {
+                        continue;
+                    }
+                    seen.push((start, end));
+                    let key = normalized(text);
+                    let repeats = emitted
+                        .iter()
+                        .find(|(t, s, e)| !key.is_empty() && *t == key && same_speech((*s, *e), (start, end)));
+                    let verdict = deduper.check_and_record(text, start, end);
+                    match (verdict, repeats) {
+                        (DedupVerdict::Emit, None) => {
+                            if !key.is_empty() {
+                                emitted.push((key, start, end));
+                            }
+                        }
+                        (DedupVerdict::Duplicate { previous_start, previous_end }, Some(_)) => {
+                            prop_assert!(emitted.iter().any(|(t, s, e)| *t == key
+                                && *s == previous_start
+                                && *e == previous_end));
+                        }
+                        (verdict, repeats) => prop_assert!(
+                            false,
+                            "{:?} for {:?} [{}, {}] but the rule says {:?}",
+                            verdict, text, start, end, repeats
+                        ),
+                    }
+                    prop_assert!(deduper.len() <= MAX_HISTORY_ENTRIES);
+                }
+            }
+
+            /// The hard cap holds for any input, however dense or disordered.
+            #[test]
+            fn history_never_exceeds_the_cap(
+                segments in proptest::collection::vec(
+                    (-1.0e3f64..1.0e3, 0.0f64..1.0, 0u32..1000),
+                    1..400,
+                ),
+            ) {
+                let mut deduper = TranscriptDeduper::new();
+                for (start, length, word) in segments {
+                    deduper.check_and_record(&format!("word {word}"), start, start + length);
+                    prop_assert!(deduper.len() <= MAX_HISTORY_ENTRIES);
+                }
+            }
+        }
+    }
+
     #[test]
     fn normalization_keeps_internal_punctuation_meaningful() {
         assert_eq!(normalize_text("  Hello,   World!  "), "hello, world");
