@@ -527,7 +527,18 @@ export function RecordingControllerProvider({
   }, [refetchMeetings, reportError, router, setCurrentMeeting]);
 
   const performStart = useCallback(async (options: StartRecordingOptions = {}) => {
+    let nativeStartInvoked = false;
+    let requestRejected = false;
+    // A claimed request must always be settled: the native start command
+    // refuses every later start while one stays claimed.
+    const rejectRequest = async (error: string) => {
+      if (!options.requestId || nativeStartInvoked || requestRejected) return;
+      requestRejected = true;
+      await meetingActivityService.acknowledgeRecordingRequest(options.requestId, false, error).catch(() => {});
+    };
+
     if (recording && ['starting', 'recording', 'paused', 'saving'].includes(recording.status)) {
+      await rejectRequest('A recording is already in progress.');
       if (recording.meeting_id) {
         await flushNotes().catch((error) => {
           console.warn('Could not save notes before returning to the recording:', error);
@@ -543,14 +554,6 @@ export function RecordingControllerProvider({
       localStorage.getItem(LIVE_TRANSCRIPTION_STORAGE_KEY),
       betaFeatures.liveTranscription,
     );
-
-    let nativeStartInvoked = false;
-    let requestRejected = false;
-    const rejectRequest = async (error: string) => {
-      if (!options.requestId || nativeStartInvoked || requestRejected) return;
-      requestRejected = true;
-      await meetingActivityService.acknowledgeRecordingRequest(options.requestId, false, error).catch(() => {});
-    };
 
     try {
       await invoke('set_live_transcription_enabled', { enabled: liveTranscription });
@@ -680,6 +683,11 @@ export function RecordingControllerProvider({
       return refuse(active.kind === 'finalize'
         ? 'Finish saving the previous meeting before starting another.'
         : `Wait for ${active.kind} to finish before starting another meeting.`);
+    }
+    // Joining the start already running would leave this request claimed
+    // and never acknowledged; refusing it lets the handler settle it.
+    if (active && options.requestId) {
+      return Promise.reject(new LifecycleBusyError('A recording is already starting.'));
     }
     if (unfinished.length === 0) return runLifecycle('start', null, () => performStart(options));
     // A previous meeting whose saving failed gets one more try, but it never

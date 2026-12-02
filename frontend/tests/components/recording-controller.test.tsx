@@ -453,6 +453,49 @@ describe('RecordingControllerProvider', () => {
     expect(acknowledgeRecordingRequest).not.toHaveBeenCalled();
   });
 
+  test('settles a claimed request that finds a recording already in progress', async () => {
+    activityRecording = {
+      session_id: 'active-session', meeting_id: 'meeting-active', status: 'recording', error: null,
+    };
+    await mount();
+    await act(async () => {
+      requestCallback?.({
+        request_id: 'request-during-recording', source: 'meeting_prompt', status: 'pending',
+        claimed_by: null, started_session_id: null,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(claimRecordingRequest).toHaveBeenCalledWith('request-during-recording', 'main-recording-controller');
+    expect(startRecordingWithDevices).not.toHaveBeenCalled();
+    // Left claimed, the native side would refuse every later start with
+    // "Recording request is already claimed".
+    expect(acknowledgeRecordingRequest).toHaveBeenCalledTimes(1);
+    expect(acknowledgeRecordingRequest.mock.calls[0]?.slice(0, 2)).toEqual(['request-during-recording', false]);
+  });
+
+  test('settles a claimed request that arrives while another start is running', async () => {
+    await mount();
+    let userStart!: Promise<void>;
+    act(() => { userStart = controller.startRecording({ source: 'app_shell' }); });
+    await act(async () => {
+      requestCallback?.({
+        request_id: 'request-during-start', source: 'tray', status: 'pending',
+        claimed_by: null, started_session_id: null,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(claimRecordingRequest).toHaveBeenCalledWith('request-during-start', 'main-recording-controller');
+    expect(acknowledgeRecordingRequest).toHaveBeenCalledTimes(1);
+    expect(acknowledgeRecordingRequest.mock.calls[0]?.slice(0, 2)).toEqual(['request-during-start', false]);
+
+    startResult.resolve({ session_id: 'user-session' });
+    await act(async () => { await userStart; });
+    expect(startRecordingWithDevices).toHaveBeenCalledTimes(1);
+    expect(startRecordingWithDevices.mock.calls[0]?.[3]).toBeUndefined();
+  });
+
   test('negative-acknowledges a prompt once when preflight fails before native start', async () => {
     invoke.mockImplementationOnce(async () => { throw new Error('configuration unavailable'); });
     await mount();
