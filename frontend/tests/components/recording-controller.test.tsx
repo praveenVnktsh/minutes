@@ -357,6 +357,17 @@ describe('RecordingControllerProvider', () => {
     expect(push).toHaveBeenCalledWith('/meeting-details?id=meeting-created');
   });
 
+  test('a failed activity refresh after a successful start does not report the start as failed', async () => {
+    rehydrate.mockImplementationOnce(async () => { throw new Error('snapshot unavailable'); });
+    await mount();
+    const start = controller.startRecording({ source: 'app_shell' });
+    startResult.resolve({ session_id: 'rehydrate-fails-session' });
+    await act(async () => { await start; });
+
+    expect(push).toHaveBeenCalledWith('/meeting-details?id=meeting-created');
+    expect(controller.feedback?.title).not.toBe('Recording could not start');
+  });
+
   test('Return creates the meeting a recording is missing instead of failing', async () => {
     createMeeting.mockImplementationOnce(async () => { throw new Error('database busy'); });
     await mount();

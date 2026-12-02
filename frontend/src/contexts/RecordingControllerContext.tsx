@@ -644,7 +644,11 @@ export function RecordingControllerProvider({
       void showRecordingNotification().catch((error) => {
         console.warn('Could not show the recording notification:', error);
       });
-      await rehydrate();
+      // The recording is running and its meeting is open: a failed refresh of
+      // the activity snapshot is not a failed start.
+      await rehydrate().catch((error) => {
+        console.warn('Could not refresh the recording activity:', error);
+      });
     } catch (error) {
       const text = messageOf(error);
       await rejectRequest(text);
