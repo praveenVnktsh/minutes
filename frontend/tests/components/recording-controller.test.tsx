@@ -372,6 +372,88 @@ describe('RecordingControllerProvider', () => {
     expect(push).toHaveBeenCalledWith('/meeting-details?id=meeting-created');
   });
 
+  test('a second Return while the missing meeting is being created does not create another', async () => {
+    createMeeting.mockImplementationOnce(async () => { throw new Error('database busy'); });
+    await mount();
+    const start = controller.startRecording({ source: 'app_shell' });
+    startResult.resolve({ session_id: 'double-return-session' });
+    await act(async () => { await start; });
+
+    const creation = deferred<{ status: string; meeting_id: string }>();
+    createMeeting.mockImplementationOnce(() => creation.promise);
+    let first!: Promise<void>;
+    let second!: Promise<void>;
+    await act(async () => {
+      first = controller.returnToRecording();
+      second = controller.returnToRecording();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    creation.resolve({ status: 'created', meeting_id: 'meeting-created' });
+    await act(async () => { await Promise.all([first, second]); });
+
+    expect(createMeeting).toHaveBeenCalledTimes(2);
+  });
+
+  test('stopping while Return creates the meeting saves into that meeting', async () => {
+    createMeeting.mockImplementationOnce(async () => { throw new Error('database busy'); });
+    await mount();
+    const start = controller.startRecording({ source: 'app_shell' });
+    startResult.resolve({ session_id: 'return-then-stop-session' });
+    await act(async () => { await start; });
+
+    const creation = deferred<{ status: string; meeting_id: string }>();
+    createMeeting.mockImplementationOnce(() => creation.promise);
+    activityRecording = {
+      session_id: 'return-then-stop-session', meeting_id: null, status: 'recording', error: null,
+    };
+    recordingDuration = 30;
+    transcriptHistory = [{ id: 'one', text: 'kept', display_time: '00:01', audio_end_time: 1 }];
+    stopRecording.mockImplementationOnce(async () => {
+      nativeStopCompleted = true;
+      activityRecording = null;
+    });
+    await act(async () => renderer!.update(<RecordingControllerProvider><Probe /></RecordingControllerProvider>));
+    let returning!: Promise<void>;
+    let stopping!: Promise<void>;
+    await act(async () => {
+      returning = controller.returnToRecording();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      stopping = controller.stopRecording();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    creation.resolve({ status: 'created', meeting_id: 'meeting-from-return' });
+    await act(async () => { await Promise.all([returning, stopping]); });
+
+    expect(saveMeeting).toHaveBeenCalledTimes(1);
+    expect(saveMeeting.mock.calls[0]?.[4]).toBe('meeting-from-return');
+  });
+
+  test('a stale Retry after the recording was saved does not create another meeting', async () => {
+    createMeeting.mockImplementationOnce(async () => { throw new Error('database busy'); });
+    await mount();
+    const start = controller.startRecording({ source: 'app_shell' });
+    startResult.resolve({ session_id: 'stale-retry-session' });
+    await act(async () => { await start; });
+    expect(controller.feedback?.title).toBe('Recording started, but its meeting could not be prepared');
+
+    activityRecording = {
+      session_id: 'stale-retry-session', meeting_id: null, status: 'recording', error: null,
+    };
+    recordingDuration = 30;
+    transcriptHistory = [{ id: 'one', text: 'kept', display_time: '00:01', audio_end_time: 1 }];
+    stopRecording.mockImplementationOnce(async () => {
+      nativeStopCompleted = true;
+      activityRecording = null;
+    });
+    await act(async () => renderer!.update(<RecordingControllerProvider><Probe /></RecordingControllerProvider>));
+    await act(async () => { await controller.stopRecording(); });
+    expect(saveMeeting).toHaveBeenCalledTimes(1);
+
+    await act(async () => { await controller.retryFeedback(); });
+
+    expect(createMeeting).toHaveBeenCalledTimes(1);
+  });
+
   test('opens the new meeting even when binding it to the native session fails', async () => {
     bindActiveRecordingMeeting.mockImplementationOnce(async () => { throw new Error('bind failed'); });
     await mount();
