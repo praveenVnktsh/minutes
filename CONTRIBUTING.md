@@ -30,6 +30,8 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs
 
 GitHub applies the same file automatically when it renders blame on the web.
 
+A change that adds a git dependency or another registry must also add it to `allow-git` in `deny.toml`; `bash scripts/audit-deps.sh` fails until it does. See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+
 Keep unrelated changes separate and never commit API keys, signing keys, recordings, transcripts, model binaries, or other private data.
 
 ## Verification
