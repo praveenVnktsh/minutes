@@ -33,6 +33,7 @@ required-features = ["dev-replay"]
 tauri-build = { version = "2.3.0", features = [] }
 reqwest = { version = "0.11", features = ["blocking", "multipart", "json", "stream"] }
 zip = "2.2"           # ZIP extraction (FFmpeg sidecar download)
+sha2 = "0.10"         # Verifies the FFmpeg download against its pinned checksum
 
 
 [dependencies]
@@ -107,8 +108,6 @@ ringbuf = "0.4.8"
 tempfile = "3.3.0"
 proptest = { version = "1.5", default-features = false, features = ["std"] }
 chrono-tz = "0.10"
-
-ffmpeg-sidecar = { git = "https://github.com/nathanbabcock/ffmpeg-sidecar", branch = "main" }
 
 sqlx = { version = "0.8", features = [ "runtime-tokio", "sqlite", "chrono"] }
 
