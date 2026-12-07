@@ -420,9 +420,22 @@ pub(crate) async fn discard_meeting(
             .flatten()
             .filter(|folder| !folder.trim().is_empty());
 
+    let notes_json: Option<String> =
+        sqlx::query_scalar::<_, Option<String>>("SELECT notes_json FROM meeting_notes WHERE meeting_id = ?")
+            .bind(meeting_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+
     MeetingsRepository::delete_meeting(pool, meeting_id)
         .await
         .map_err(|e| e.to_string())?;
+
+    if let Some(notes_json) = notes_json {
+        crate::note_images::forget_meeting_images(pool, &notes_json).await;
+    }
 
     let mut result = DiscardMeetingResult::default();
     if let Some(folder) = folder {

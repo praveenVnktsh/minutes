@@ -151,6 +151,7 @@ async fn load_notes_context(
     .await
     .map_err(|error| format!("Could not load raw notes: {error}"))?
     .flatten()
+    .map(|notes| crate::note_images::strip_for_ai(&notes))
     .unwrap_or_default();
     let stored_summary = sqlx::query_scalar::<_, Option<String>>(
         "SELECT result FROM summary_processes WHERE meeting_id = ?",

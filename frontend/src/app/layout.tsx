@@ -1,6 +1,7 @@
 'use client'
 
 import './globals.css'
+import { routeImageDrop, wantsImageDrop } from '@/lib/noteImages'
 import localFont from 'next/font/local'
 import { useCallback, useEffect, useLayoutEffect, useState } from 'react'
 import { usePathname } from 'next/navigation'
@@ -118,10 +119,14 @@ function ImportSurfaces({ open, onOpenChange, filePath, onFileDrop }: {
         if (!disposed) console.warn('[Import] Desktop drop events are unavailable:', error)
       }
     }
-    void retain(listen('tauri://drag-enter', () => setShowDropOverlay(true)))
+    // Images dropped while notes are open go into the notes, not to import.
+    void retain(listen<{ paths?: string[] }>('tauri://drag-enter', ({ payload }) => {
+      setShowDropOverlay(!wantsImageDrop(payload?.paths))
+    }))
     void retain(listen('tauri://drag-leave', () => setShowDropOverlay(false)))
     void retain(listen<{ paths: string[] }>('tauri://drag-drop', ({ payload }) => {
       setShowDropOverlay(false)
+      if (routeImageDrop(payload.paths)) return
       onFileDrop(payload.paths)
     }))
     return () => {

@@ -40,7 +40,7 @@
       "csp": {
         "default-src": "'self'",
         "style-src": "'self' 'unsafe-inline'",
-        "img-src": "'self' asset: https://asset.localhost data:",
+        "img-src": "'self' asset: https://asset.localhost data: https: minutes-img: minutes-img://localhost",
         "media-src": "'self' asset: http://asset.localhost https://asset.localhost",
         "connect-src": "'self' http://localhost:11434 http://localhost:8178 https://api.ollama.ai"
       },
