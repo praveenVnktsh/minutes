@@ -81,8 +81,8 @@ fn download_and_extract_ffmpeg(
         target
     );
 
-    // Get platform-specific download URL
-    let url = get_ffmpeg_url_for_target(target)?;
+    // Get platform-specific download URL and the archive's pinned checksum
+    let (url, expected_sha256) = get_ffmpeg_url_for_target(target)?;
 
     println!("cargo:warning=⬇️  Downloading from: {}", url);
 
@@ -93,7 +93,7 @@ fn download_and_extract_ffmpeg(
         .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
 
     let response = client
-        .get(&url)
+        .get(url)
         .send()
         .map_err(|e| format!("Failed to download: {}", e))?;
 
@@ -107,18 +107,24 @@ fn download_and_extract_ffmpeg(
         total_size as f64 / 1_048_576.0
     );
 
-    // Download to temp file
-    let temp_dir = std::env::temp_dir();
+    let content = response
+        .bytes()
+        .map_err(|e| format!("Failed to read response: {}", e))?;
+
+    // Check the archive against its pinned checksum before anything is
+    // extracted or run: a release asset can be replaced after the fact, and
+    // build.rs runs the binary (`ffmpeg -version`) and bundles it into the app.
+    verify_sha256(&content, expected_sha256, url)?;
+
+    // Write the archive into this build's own OUT_DIR rather than the shared
+    // system temp directory, so no other process can swap it before extraction.
+    let work_dir = build_work_dir()?;
     let archive_filename = url.split('/').next_back().unwrap_or("ffmpeg-archive");
-    let archive_path = temp_dir.join(format!("ffmpeg-build-{}-{}", target, archive_filename));
+    let archive_path = work_dir.join(format!("ffmpeg-build-{}-{}", target, archive_filename));
 
     {
         let mut file = std::fs::File::create(&archive_path)
             .map_err(|e| format!("Failed to create temp file: {}", e))?;
-
-        let content = response
-            .bytes()
-            .map_err(|e| format!("Failed to read response: {}", e))?;
 
         file.write_all(&content)
             .map_err(|e| format!("Failed to write archive: {}", e))?;
@@ -138,14 +144,54 @@ fn download_and_extract_ffmpeg(
     Ok(())
 }
 
-/// Get FFmpeg download URL for specific target triple. Minutes ships for
-/// Apple Silicon only.
-fn get_ffmpeg_url_for_target(target: &str) -> Result<String, String> {
+/// Archive the build downloads for Apple Silicon.
+const FFMPEG_ARM64_URL: &str =
+    "https://github.com/Zackriya-Solutions/ffmpeg-binaries/releases/download/0.0.1/ffmpeg80arm.zip";
+
+/// SHA-256 of [`FFMPEG_ARM64_URL`]. It matches the digest GitHub records for
+/// the release asset (`gh api repos/Zackriya-Solutions/ffmpeg-binaries/releases/tags/0.0.1`),
+/// uploaded 2026-02-08 and not replaced since. To move to another FFmpeg build,
+/// change the URL and this hash together.
+const FFMPEG_ARM64_SHA256: &str =
+    "0d4efcaf6a098430a708e0af694a84792938921fa126162787ae98c6151d7a95";
+
+/// Get the FFmpeg download URL and its pinned SHA-256 for a target triple.
+/// Minutes ships for Apple Silicon only.
+fn get_ffmpeg_url_for_target(target: &str) -> Result<(&'static str, &'static str), String> {
     if target == "aarch64-apple-darwin" {
-        Ok("https://github.com/Zackriya-Solutions/ffmpeg-binaries/releases/download/0.0.1/ffmpeg80arm.zip".to_string())
+        Ok((FFMPEG_ARM64_URL, FFMPEG_ARM64_SHA256))
     } else {
         Err(format!("Unsupported target platform: {}", target))
     }
+}
+
+/// Fail unless `content` hashes to `expected` (lowercase hex SHA-256).
+fn verify_sha256(content: &[u8], expected: &str, url: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+
+    let actual = hex_lower(&Sha256::digest(content));
+    if actual != expected {
+        return Err(format!(
+            "Checksum mismatch for {url}: expected sha256 {expected}, got {actual}. \
+             The file at that URL is not the one this build pins, so it was not \
+             extracted or run. To build with your own FFmpeg instead, copy it to \
+             frontend/src-tauri/binaries/ffmpeg-<target triple>."
+        ));
+    }
+    println!("cargo:warning=🔒 FFmpeg archive checksum verified (sha256 {actual})");
+    Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A scratch directory inside this build's OUT_DIR.
+fn build_work_dir() -> Result<std::path::PathBuf, String> {
+    let out_dir = std::env::var("OUT_DIR").map_err(|e| format!("OUT_DIR not set: {}", e))?;
+    let dir = std::path::PathBuf::from(out_dir).join("ffmpeg-download");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {:?}: {}", dir, e))?;
+    Ok(dir)
 }
 
 /// Extract FFmpeg binary from the downloaded ZIP archive
@@ -154,7 +200,7 @@ fn extract_ffmpeg_from_archive(
     target: &str,
     output_path: &std::path::PathBuf,
 ) -> Result<(), String> {
-    let extract_dir = std::env::temp_dir().join(format!("ffmpeg-extract-{}", target));
+    let extract_dir = build_work_dir()?.join(format!("ffmpeg-extract-{}", target));
 
     // Clean old extraction directory
     let _ = std::fs::remove_dir_all(&extract_dir);
@@ -240,7 +286,10 @@ fn extract_zip(
         {
             use std::os::unix::fs::PermissionsExt;
             if let Some(mode) = file.unix_mode() {
-                std::fs::set_permissions(&outpath, std::fs::Permissions::from_mode(mode)).ok();
+                // Keep only the rwx bits: setuid, setgid and sticky bits from an
+                // archive must never reach the filesystem (RUSTSEC-2026-0367).
+                std::fs::set_permissions(&outpath, std::fs::Permissions::from_mode(mode & 0o777))
+                    .ok();
             }
         }
     }
