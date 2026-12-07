@@ -3,11 +3,12 @@
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, ReactNode, MutableRefObject } from 'react';
 import { Transcript, TranscriptUpdate } from '@/types';
 import { toast } from 'sonner';
+import { writeClipboardText } from '@/lib/clipboard';
+import { transcriptMarkdown } from '@/lib/meetingExport';
 import { useRecordingState } from './RecordingStateContext';
 import { transcriptService } from '@/services/transcriptService';
 import { recordingService } from '@/services/recordingService';
 import { indexedDBService } from '@/services/indexedDBService';
-import { bracketedClock } from '@/lib/format';
 
 export interface TranscriptContextType {
   transcripts: Transcript[];
@@ -460,15 +461,19 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  // Copy transcript to clipboard with recording-relative timestamps
+  // Copy the transcript so far (works while recording), in the same format
+  // as a saved meeting's "Copy transcript".
   const copyTranscript = useCallback(() => {
-    // Format timestamps as recording-relative [MM:SS] instead of wall-clock time
-    const fullTranscript = transcripts
-      .map(t => `${bracketedClock(t.audio_start_time)}${t.speaker ? ` [${t.speaker === 'mic' ? 'You' : t.speaker === 'system' ? 'Others' : t.speaker}]` : ''} ${t.text}`)
-      .join('\n');
-    navigator.clipboard.writeText(fullTranscript);
-
-    toast.success("Transcript copied to clipboard");
+    if (transcripts.length === 0) {
+      toast.error('No transcript to copy yet');
+      return;
+    }
+    writeClipboardText(`${transcriptMarkdown(transcripts)}\n`)
+      .then(() => toast.success('Transcript copied to clipboard'))
+      .catch((error) => {
+        console.error('Failed to copy transcript:', error);
+        toast.error('Failed to copy transcript');
+      });
   }, [transcripts]);
 
   // Force flush buffer (for final transcript processing)
