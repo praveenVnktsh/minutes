@@ -8,6 +8,7 @@ import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useConfig } from '@/contexts/ConfigContext';
 import { Switch } from '@/components/ui/switch';
+import { Copy } from 'lucide-react';
 import { useCopilot } from '@/hooks/useCopilot';
 import { isQuestionLine, questionLineStarts } from '@/lib/copilot';
 import {
@@ -61,7 +62,7 @@ function useLivePartials(active: boolean): LivePartials {
  */
 export function LiveTranscriptPanel() {
   const source = useLiveSource();
-  const { transcripts } = useTranscripts();
+  const { transcripts, copyTranscript } = useTranscripts();
   const { isRecording, isPaused, isProcessing, isStopping } = useRecordingState();
   const { betaFeatures } = useConfig();
   const [liveEnabled, setLiveEnabled] = useState(() =>
@@ -132,6 +133,17 @@ export function LiveTranscriptPanel() {
             <span className={`h-1.5 w-1.5 rounded-full bg-recording ${isPaused ? '' : 'animate-pulse'}`} />
             {isPaused ? 'Paused' : 'Live'}
           </div>
+          <div className="flex items-center gap-4">
+          <button
+            type="button"
+            onClick={copyTranscript}
+            disabled={transcripts.length === 0}
+            className="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[11px] text-[var(--ink-muted)] hover:bg-[var(--surface-1)] hover:text-ink disabled:pointer-events-none disabled:opacity-40"
+            title="Copy the transcript so far"
+          >
+            <Copy className="h-3.5 w-3.5" aria-hidden />
+            Copy transcript
+          </button>
           {toggleAvailable && (
             <label
               className="flex items-center gap-2 text-[11px] text-[var(--ink-muted)]"
@@ -141,6 +153,7 @@ export function LiveTranscriptPanel() {
               Live transcript
             </label>
           )}
+          </div>
         </div>
       </div>
       {toggleAvailable && !liveEnabled ? (
