@@ -18,6 +18,8 @@ import {
   type AiBlocks,
 } from '@/lib/aiRawNotes';
 import { useShowAiNotes } from '@/lib/aiNotes';
+import { saveNoteImageFromPath, setImageDropHandler, uploadNoteImage } from '@/lib/noteImages';
+import { toast } from 'sonner';
 import '@blocknote/shadcn/style.css';
 import '@blocknote/core/fonts/inter.css';
 
@@ -94,6 +96,8 @@ export function BlockNotesEditor({
   const [showAi] = useShowAiNotes();
   const editor = useCreateBlockNote({
     initialContent: startingBlocks,
+    // Pasted, dropped and /image pictures are saved as files (note_images.rs).
+    uploadFile: editable && onChange ? uploadNoteImage : undefined,
     placeholders: {
       default: 'Start typing your notes…',
       emptyDocument: 'Start typing your notes…',
@@ -178,6 +182,35 @@ export function BlockNotesEditor({
       });
     });
   }, [document.rawMarkdown, editable, editor, onChange]);
+
+  // Images dropped on the window come through the native drop (it also
+  // takes audio files for import), not the editor's own drop handling.
+  const acceptsImages = editable && Boolean(onChange);
+  useEffect(() => {
+    if (!acceptsImages) return;
+    return setImageDropHandler((paths) => {
+      void (async () => {
+        const added: PartialBlock[] = [];
+        for (const path of paths) {
+          try {
+            added.push({ type: 'image', props: { url: await saveNoteImageFromPath(path) } });
+          } catch (error) {
+            toast.error(`Could not add ${path.split('/').pop()}: ${String(error)}`);
+          }
+        }
+        if (added.length === 0) return;
+        let after: string | undefined;
+        try {
+          after = editor.getTextCursorPosition().block.id;
+        } catch {
+          after = undefined;
+        }
+        after ??= editor.document[editor.document.length - 1]?.id;
+        if (after) editor.insertBlocks(added, after, 'after');
+        else editor.replaceBlocks(editor.document, added);
+      })();
+    });
+  }, [acceptsImages, editor]);
 
   /** A block with no text (and no nested blocks), e.g. the starting bullet. */
   function isEmptyBlock(block: Block): boolean {

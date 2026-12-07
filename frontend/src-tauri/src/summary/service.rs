@@ -558,7 +558,8 @@ impl SummaryService {
         .fetch_optional(pool)
         .await
         .map_err(|e| format!("Failed to load notes for {}: {}", meeting_id, e))?
-        .flatten();
+        .flatten()
+        .map(|notes| crate::note_images::strip_for_ai(&notes));
 
         info!(
             "Regenerating title for meeting_id {} with {}/{}",

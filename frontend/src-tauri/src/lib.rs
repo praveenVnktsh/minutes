@@ -50,6 +50,7 @@ pub mod debug_mode;
 pub mod download_eta;
 pub mod groq;
 pub mod live_notes;
+pub mod note_images;
 pub mod live_summary;
 pub mod meeting_activity;
 pub mod meeting_assistant;
@@ -561,6 +562,10 @@ pub fn run() {
     log::set_max_level(log::LevelFilter::Info);
 
     tauri::Builder::default()
+        // Pictures in meeting notes (note_images.rs).
+        .register_uri_scheme_protocol(note_images::SCHEME, |_ctx, request| {
+            note_images::serve_request(&request)
+        })
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             log_info!(
                 "Second app instance requested with args: {:?}, cwd: {:?}",
@@ -704,6 +709,16 @@ pub fn run() {
                 return Ok(());
             }
 
+            note_images::init(_app.handle());
+            {
+                let app = _app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = app.try_state::<state::AppState>() {
+                        note_images::sweep(state.db_manager.pool()).await;
+                    }
+                });
+            }
+
             // Speech models (FluidAudio, Core ML): create the store, point the
             // batch helper at it (before the queue can run a job), and once onboarding is done migrate retired
             // settings and fetch missing models in the background.
@@ -820,6 +835,8 @@ pub fn run() {
             live_notes::attach_live_notes,
             live_notes::get_meeting_live_notes,
             live_notes::save_meeting_live_notes,
+            note_images::save_note_image,
+            note_images::save_note_image_from_path,
             live_summary::get_live_timeline,
             live_summary::has_live_enhanced_notes,
             live_summary::list_meeting_timeline_entries,
