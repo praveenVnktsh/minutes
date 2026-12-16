@@ -1,0 +1,27 @@
+# cargo-deny configuration: where Rust dependencies may come from, and the
+# RustSec advisories they are checked against. Run it with
+# scripts/audit-deps.sh (or `cargo deny check sources advisories`).
+#
+# Only the `sources` and `advisories` checks are used. Licenses and bans are
+# not configured.
+
+[graph]
+# Minutes builds for Apple Silicon macOS only.
+targets = ["aarch64-apple-darwin"]
+
+[sources]
+# Every dependency comes from crates.io unless it is listed here. A new git
+# dependency or registry fails the check until someone adds it below on
+# purpose, so it gets a reviewer's attention instead of arriving unnoticed.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    # Pinned to a commit in frontend/src-tauri/Cargo.toml.
+    "https://github.com/yury/cidre",
+]
+
+[advisories]
+# Advisories accepted on purpose go here, each with a reason, e.g.
+# { id = "RUSTSEC-0000-0000", reason = "why it does not apply" }.
+ignore = []

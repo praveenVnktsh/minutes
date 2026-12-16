@@ -22,11 +22,24 @@ cp "$REPO_DIR/target/release/llama-helper" "$SIDECAR_DIR/llama-helper-$TARGET_TR
 echo "Building speech-helper (FluidAudio: Core ML transcription, VAD, diarization)..."
 bash "$REPO_DIR/speech-helper/build.sh" release
 
+# A build from source turns the in-app updater off. Left on, it would offer
+# to replace this build with the prebuilt release from the updater endpoint
+# in tauri.conf.json, which is not the code you just built.
+# MINUTES_KEEP_UPDATER=1 keeps it.
+config='{"build":{"beforeBuildCommand":"bun run build"},"bundle":{"createUpdaterArtifacts":false}'
+if [[ "${MINUTES_KEEP_UPDATER:-0}" == "1" ]]; then
+  echo "Keeping the in-app updater (MINUTES_KEEP_UPDATER=1)."
+  config+='}'
+else
+  echo "Turning the in-app updater off for this build (set MINUTES_KEEP_UPDATER=1 to keep it)."
+  config+=',"plugins":{"updater":{"endpoints":[]}}}'
+fi
+
 echo "Building the local Minutes app..."
 cd "$FRONTEND_DIR"
 bunx tauri build \
   --bundles app \
   --no-sign \
-  --config '{"build":{"beforeBuildCommand":"bun run build"},"bundle":{"createUpdaterArtifacts":false}}'
+  --config "$config"
 
 echo "Local app: $REPO_DIR/target/release/bundle/macos/minutes.app"

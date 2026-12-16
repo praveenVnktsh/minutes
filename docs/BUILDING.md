@@ -40,6 +40,15 @@ pnpm tauri:build
 pnpm tauri:build:local:mac    # runs scripts/build-local-macos.sh
 ```
 
+The local build turns the in-app updater off. Otherwise the app would offer to replace your build with the prebuilt release from the updater endpoint in `tauri.conf.json`. Set `MINUTES_KEEP_UPDATER=1` to keep it.
+
+### What the build downloads
+
+- **FFmpeg.** `frontend/src-tauri/build.rs` downloads a prebuilt FFmpeg archive, checks its SHA-256 against the hash pinned in `build/ffmpeg.rs`, and stops the build if they differ. Nothing is extracted or run before that check. To use your own FFmpeg instead, copy it to `frontend/src-tauri/binaries/ffmpeg-aarch64-apple-darwin` before building; the build uses a binary that is already there. To move to another FFmpeg build, change the URL and the hash together.
+- **Rust, npm and Swift dependencies**, from the versions pinned in `Cargo.lock`, `frontend/pnpm-lock.yaml` and `speech-helper/Package.resolved`.
+
+The app itself downloads speech and summary models from Hugging Face when you first use them, each pinned to a commit and checked against its SHA-256. At runtime it never downloads FFmpeg: it uses the bundled copy, or one on your `PATH`.
+
 Speech recognition, VAD and diarization run in the `speech-helper` Swift sidecar (FluidAudio, Core ML), built by `speech-helper/build.sh [release|debug]`. The llama-helper sidecar is built with `--features metal`. See [GPU_ACCELERATION.md](GPU_ACCELERATION.md).
 
 ## Build Output Location
@@ -56,4 +65,11 @@ Run the same sequence PR Check runs, from the repository root:
 
 ```bash
 bash scripts/pr-check.sh
+```
+
+To audit dependencies (needs `brew install cargo-deny`):
+
+```bash
+bash scripts/audit-deps.sh           # fails if a crate comes from a source deny.toml does not allow
+bash scripts/audit-deps.sh --strict  # also fails on known advisories
 ```
